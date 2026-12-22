@@ -1,0 +1,7 @@
+{
+  "version": "1.0.0",
+  "notes": "Initial release: Consume Spend (Flasks, Elixirs, Jujus, Sharpening/Weightstones, Frenzy Potions, Thistle Tea, Runes, Hunter Ammo), Raid Hygiene & Behavior Audit, Main vs Flex Spec separation, Click-to-Inspect Gear & Enchants (25,300+ WoW Forever items + exact enchant stats), 1-click Discord Review Card PNG generator, and GitHub auto-update prompt.",
+  "exe_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/WowForeverRaidAudit.exe",
+  "items_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_items.tsv",
+  "enchants_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_enchants.tsv"
+}

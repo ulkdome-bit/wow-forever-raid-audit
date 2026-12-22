@@ -1,0 +1,2853 @@
+using System;
+using System.IO;
+using System.Net;
+using System.Text;
+using System.Drawing;
+using System.Diagnostics;
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
+using System.Drawing.Imaging;
+using System.Threading.Tasks;
+using System.Windows.Forms;
+using System.Collections.Generic;
+using System.Text.RegularExpressions;
+using System.Linq;
+
+namespace WowForeverRaidAudit {
+
+public class AuctionatorEntry {
+    public string Key;
+    public long LatestMin;
+    public int LatestDay;
+    public long LatestAvail;
+    public Dictionary<int, long> Avail = new Dictionary<int, long>();
+    public Dictionary<int, long> High = new Dictionary<int, long>();
+    public Dictionary<int, long> Low = new Dictionary<int, long>();
+}
+
+public static class CborDecoder {
+    private class Reader {
+        private byte[] data;
+        private int pos;
+        public Reader(byte[] d) { data = d; pos = 0; }
+
+        private ulong ReadArg(int ai) {
+            if (ai < 24) return (ulong)ai;
+            if (ai == 24) return data[pos++];
+            if (ai == 25) { ulong v = ((ulong)data[pos] << 8) | data[pos + 1]; pos += 2; return v; }
+            if (ai == 26) { ulong v = ((ulong)data[pos] << 24) | ((ulong)data[pos + 1] << 16) | ((ulong)data[pos + 2] << 8) | data[pos + 3]; pos += 4; return v; }
+            if (ai == 27) { ulong v = 0; for (int i = 0; i < 8; i++) v = (v << 8) | data[pos++]; return v; }
+            throw new Exception("Unsupported CBOR ai=" + ai);
+        }
+
+        public object ReadValue() {
+            byte b = data[pos++];
+            int major = b >> 5;
+            int ai = b & 0x1F;
+            if (major == 0) return (long)ReadArg(ai);
+            if (major == 1) return -1L - (long)ReadArg(ai);
+            if (major == 2 || major == 3) {
+                int len = (int)ReadArg(ai);
+                string s = Encoding.UTF8.GetString(data, pos, len);
+                pos += len;
+                return s;
+            }
+            if (major == 4) {
+                int len = (int)ReadArg(ai);
+                var list = new List<object>(len);
+                for (int i = 0; i < len; i++) list.Add(ReadValue());
+                return list;
+            }
+            if (major == 5) {
+                int len = (int)ReadArg(ai);
+                var dict = new Dictionary<string, object>(len);
+                for (int i = 0; i < len; i++) {
+                    object k = ReadValue();
+                    object v = ReadValue();
+                    dict[k != null ? k.ToString() : ""] = v;
+                }
+                return dict;
+            }
+            if (major == 6) { ReadArg(ai); return ReadValue(); }
+            if (major == 7) {
+                if (ai == 20) return false;
+                if (ai == 21) return true;
+                if (ai == 22 || ai == 23) return null;
+                if (ai == 25) { pos += 2; return 0.0; }
+                if (ai == 26) { pos += 4; return 0.0; }
+                if (ai == 27) { byte[] fb = new byte[8]; for (int i = 0; i < 8; i++) fb[7 - i] = data[pos++]; return BitConverter.ToDouble(fb, 0); }
+                return null;
+            }
+            throw new Exception("Unknown CBOR major=" + major);
+        }
+    }
+
+    public static Dictionary<string, AuctionatorEntry> ParseRealm(string path, string realmKey) {
+        byte[] raw = File.ReadAllBytes(path);
+        byte[] needle = Encoding.ASCII.GetBytes("[\"" + realmKey + "\"] = {");
+        int start = -1;
+        for (int i = 0; i <= raw.Length - needle.Length; i++) {
+            bool ok = true;
+            for (int j = 0; j < needle.Length; j++) { if (raw[i + j] != needle[j]) { ok = false; break; } }
+            if (ok) { start = i + needle.Length; break; }
+        }
+        if (start < 0) throw new Exception("Realm '" + realmKey + "' not found in Auctionator.lua");
+
+        var results = new Dictionary<string, AuctionatorEntry>();
+        int p = start;
+        while (p < raw.Length) {
+            while (p < raw.Length && (raw[p] == ' ' || raw[p] == '\t' || raw[p] == '\r' || raw[p] == '\n' || raw[p] == ',')) p++;
+            if (p >= raw.Length || raw[p] == '}') break;
+            if (raw[p] != '"') { while (p < raw.Length && raw[p] != '\n') p++; continue; }
+            p++;
+            var ms = new MemoryStream(1024 * 256);
+            while (p < raw.Length && raw[p] != '"') {
+                if (raw[p] == '\\') {
+                    p++;
+                    byte esc = raw[p++];
+                    if (esc == 'n') ms.WriteByte((byte)'\n');
+                    else if (esc == 'r') ms.WriteByte((byte)'\r');
+                    else if (esc == 't') ms.WriteByte((byte)'\t');
+                    else if (esc == '\\') ms.WriteByte((byte)'\\');
+                    else if (esc == '"') ms.WriteByte((byte)'"');
+                    else if (esc == '\'') ms.WriteByte((byte)'\'');
+                    else if (esc >= '0' && esc <= '9') {
+                        int val = esc - '0';
+                        if (p < raw.Length && raw[p] >= '0' && raw[p] <= '9') {
+                            val = val * 10 + (raw[p++] - '0');
+                            if (p < raw.Length && raw[p] >= '0' && raw[p] <= '9') val = val * 10 + (raw[p++] - '0');
+                        }
+                        ms.WriteByte((byte)val);
+                    } else ms.WriteByte(esc);
+                } else ms.WriteByte(raw[p++]);
+            }
+            p++;
+            var dec = new Reader(ms.ToArray());
+            var map = dec.ReadValue() as Dictionary<string, object>;
+            if (map != null) {
+                foreach (var kv in map) {
+                    var im = kv.Value as Dictionary<string, object>;
+                    if (im == null) continue;
+                    var entry = new AuctionatorEntry { Key = kv.Key };
+                    if (im.ContainsKey("m") && im["m"] is long) entry.LatestMin = (long)im["m"];
+                    Fill(im, "a", entry.Avail); Fill(im, "h", entry.High); Fill(im, "l", entry.Low);
+                    int maxD = 0;
+                    foreach (var d in entry.High.Keys) if (d > maxD) maxD = d;
+                    foreach (var d in entry.Avail.Keys) if (d > maxD) maxD = d;
+                    entry.LatestDay = maxD;
+                    if (entry.Avail.ContainsKey(maxD)) entry.LatestAvail = entry.Avail[maxD];
+                    results[kv.Key] = entry;
+                }
+            }
+        }
+        return results;
+    }
+
+    private static void Fill(Dictionary<string, object> parent, string field, Dictionary<int, long> dest) {
+        if (!parent.ContainsKey(field)) return;
+        var sub = parent[field] as Dictionary<string, object>;
+        if (sub == null) return;
+        foreach (var kv in sub) { int d; if (int.TryParse(kv.Key, out d) && kv.Value is long) dest[d] = (long)kv.Value; }
+    }
+}
+
+public class SpellDef {
+    public string Name;
+    public string ItemId;
+    public string Category;
+    public int Charges;
+    public long FallbackCopper;
+    public SpellDef(string n, string iid, string cat, int ch, long fb) {
+        Name = n; ItemId = iid; Category = cat; Charges = ch; FallbackCopper = fb;
+    }
+}
+
+public class ConsumeDetail {
+    public string Name;
+    public string Category;
+    public int Count;
+    public long UnitCopper;
+    public long TotalCopper;
+    public double TotalG;
+    public double Pct;
+}
+
+public class GearSlotDetail {
+    public int SlotIndex;
+    public string SlotName;
+    public int ItemId;
+    public string ItemName;
+    public int ItemLevel;
+    public int PermEnchantId;
+    public string PermEnchantName;
+    public int TempEnchantId;
+    public string TempEnchantName;
+    public string Status;
+    public string Notes;
+    public int PullsSeen;
+    public bool IsMissingCore;
+    public bool IsMissingHeadLeg;
+    public bool IsBad;
+}
+
+public static class LocalGameData {
+    private static Dictionary<int, string> itemNames;
+    private static Dictionary<int, string> dbCacheEnchants;
+    private static Dictionary<int, string> tsvEnchants;
+    private static readonly object loadLock = new object();
+    public static HashSet<int> UnresolvedItemIds = new HashSet<int>();
+    public static int TotalItemsLoaded { get { return itemNames != null ? itemNames.Count : 0; } }
+    public static int TotalEnchantsLoaded { get { return (tsvEnchants != null ? tsvEnchants.Count : 0) + (dbCacheEnchants != null ? dbCacheEnchants.Count : 0); } }
+
+    public static string AppDir {
+        get {
+            string loc = typeof(LocalGameData).Assembly.Location;
+            return !string.IsNullOrEmpty(loc) ? Path.GetDirectoryName(loc) : AppDomain.CurrentDomain.BaseDirectory;
+        }
+    }
+
+    public static void Reset() {
+        lock (loadLock) {
+            itemNames = null;
+            dbCacheEnchants = null;
+            tsvEnchants = null;
+            UnresolvedItemIds.Clear();
+        }
+    }
+
+    public static void EnsureLoaded(string referencePath) {
+        lock (loadLock) {
+            if (itemNames != null) return;
+            itemNames = new Dictionary<int, string>();
+            dbCacheEnchants = new Dictionary<int, string>();
+            tsvEnchants = new Dictionary<int, string>();
+
+            // Built-in core raid names (guaranteed even with zero external files)
+            itemNames[8345] = "Wolfshead Helm";
+            itemNames[14551] = "Edgemaster's Handguards";
+            itemNames[11815] = "Hand of Justice";
+            itemNames[13965] = "Blackhand's Breadth";
+            itemNames[12930] = "Briarwood Reed";
+            itemNames[19120] = "Rune of the Guard Captain";
+            itemNames[20130] = "Diamond Flask";
+            itemNames[17774] = "Mark of the Chosen";
+            itemNames[10725] = "Gnomish Battle Chicken";
+            itemNames[10455] = "Chained Essence of Eranikus";
+            itemNames[18639] = "Ultra-Flash Shadow Reflector";
+            itemNames[18638] = "Hyper-Radiant Flame Reflector";
+            itemNames[18634] = "Gyrofreeze Ice Reflector";
+            itemNames[11122] = "Carrot on a Stick";
+            itemNames[12846] = "Argent Dawn Commission";
+            itemNames[13209] = "Seal of the Dawn";
+            itemNames[19812] = "Rune of the Dawn";
+            itemNames[2820]  = "Nifty Stopwatch";
+            itemNames[19141] = "Luffa";
+            itemNames[4984]  = "Skull of Impending Doom";
+            itemNames[19309] = "Tome of Shadow Force";
+
+            try {
+                // Layer 1: Local TSV caches next to exe (wowf_items.tsv = 19,470 static Forever DB2 items; wowf_enchants.tsv = 2,219 enchants; custom_items.tsv = auto-fetched)
+                LoadTsvDict(Path.Combine(AppDir, "wowf_items.tsv"), itemNames, true);
+                LoadTsvDict(Path.Combine(AppDir, "custom_items.tsv"), itemNames, true);
+                LoadTsvDict(Path.Combine(AppDir, "wowf_enchants.tsv"), tsvEnchants, true);
+
+                // Find _forever_ root folder from reference path or auto-discover across drives
+                string root = "";
+                if (!string.IsNullOrEmpty(referencePath)) {
+                    int idx = referencePath.IndexOf("_forever_", StringComparison.OrdinalIgnoreCase);
+                    if (idx >= 0) root = referencePath.Substring(0, idx + "_forever_".Length);
+                }
+                if (string.IsNullOrEmpty(root)) root = FindWowForeverRoot();
+                if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) return;
+
+                // Layer 2: WoW Client DBCache.bin (13,900+ live server-hotfixed ItemSparse/ItemSearchName + SpellItemEnchantment!)
+                string dbCache = Path.Combine(root, @"Cache\ADB\enUS\DBCache.bin");
+                if (File.Exists(dbCache)) ParseDbCache(dbCache);
+
+                // Layer 3: ALL WTF\**\*.lua item links (Syndicator, GearMatic, RCLootCouncil, etc.)
+                string wtfDir = Path.Combine(root, "WTF");
+                if (Directory.Exists(wtfDir)) {
+                    var rxLink = new Regex(@"item:(\d+):[^\|]*\|h\[([^\]]+)\]", RegexOptions.Compiled);
+                    foreach (var luaFile in Directory.GetFiles(wtfDir, "*.lua", SearchOption.AllDirectories)) {
+                        try {
+                            long len = new FileInfo(luaFile).Length;
+                            if (len > 25 * 1024 * 1024) continue;
+                            string txt = File.ReadAllText(luaFile);
+                            if (txt.IndexOf("|h[", StringComparison.Ordinal) < 0) continue;
+                            foreach (Match m in rxLink.Matches(txt)) {
+                                int id;
+                                if (int.TryParse(m.Groups[1].Value, out id) && !itemNames.ContainsKey(id))
+                                    itemNames[id] = m.Groups[2].Value;
+                            }
+                        } catch { }
+                    }
+                }
+
+                // Layer 4: CraftersJournal ItemNames tables
+                string cjData = Path.Combine(root, @"Interface\AddOns\CraftersJournal\Data");
+                if (Directory.Exists(cjData)) {
+                    var rxCj = new Regex(@"ItemNames\[(\d+)\]\s*=\s*""([^""]+)""", RegexOptions.Compiled);
+                    foreach (var lua in Directory.GetFiles(cjData, "*.lua")) {
+                        if (Path.GetFileName(lua).StartsWith("Names_")) continue;
+                        string txt = File.ReadAllText(lua);
+                        foreach (Match m in rxCj.Matches(txt)) {
+                            int id;
+                            if (int.TryParse(m.Groups[1].Value, out id) && !itemNames.ContainsKey(id))
+                                itemNames[id] = m.Groups[2].Value;
+                        }
+                    }
+                }
+
+                // Layer 5: ForeverDungeonJournal loot, PvP, Reals & Quest tables
+                string fdjDir = Path.Combine(root, @"Interface\AddOns\ForeverDungeonJournal");
+                if (Directory.Exists(fdjDir)) {
+                    var rxFdj = new Regex(@"\{\s*(\d{3,6})\s*,\s*""([^""\\]{3,65})""", RegexOptions.Compiled);
+                    var rxBracket = new Regex(@"\[(\d{3,6})\]\s*=\s*""([^""\\]{3,65})""", RegexOptions.Compiled);
+                    string[] targets = { "Raids.lua", "Dungeons.lua", "TierSets.lua", "Tier05Chain.lua", "SharedLoot.lua", "QuestRewards.lua", "QuestUpdates.lua", "PvPRewards.lua", "UndermineReals.lua" };
+                    foreach (var fname in targets) {
+                        foreach (var f in Directory.GetFiles(fdjDir, fname, SearchOption.AllDirectories)) {
+                            string txt = File.ReadAllText(f);
+                            foreach (Match m in rxFdj.Matches(txt)) {
+                                int id;
+                                string nm = m.Groups[2].Value;
+                                if (int.TryParse(m.Groups[1].Value, out id) && !itemNames.ContainsKey(id)) {
+                                    if (!nm.StartsWith("Interface") && char.IsUpper(nm[0])) itemNames[id] = nm;
+                                }
+                            }
+                            foreach (Match m in rxBracket.Matches(txt)) {
+                                int id;
+                                string nm = m.Groups[2].Value;
+                                if (int.TryParse(m.Groups[1].Value, out id) && !itemNames.ContainsKey(id)) {
+                                    if (!nm.StartsWith("Interface") && char.IsUpper(nm[0])) itemNames[id] = nm;
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch { }
+        }
+    }
+
+    public static string FindWowForeverRoot() {
+        string[] rels = {
+            @"World of Warcraft\_forever_",
+            @"Program Files (x86)\World of Warcraft\_forever_",
+            @"Program Files\World of Warcraft\_forever_",
+            @"Games\World of Warcraft\_forever_"
+        };
+        foreach (var drv in DriveInfo.GetDrives()) {
+            if (!drv.IsReady || drv.DriveType != DriveType.Fixed) continue;
+            foreach (var rel in rels) {
+                string cand = Path.Combine(drv.Name, rel);
+                if (Directory.Exists(cand)) return cand;
+            }
+        }
+        return "";
+    }
+
+    private static void LoadTsvDict(string path, Dictionary<int, string> dest, bool overwrite) {
+        if (!File.Exists(path)) return;
+        foreach (var line in File.ReadLines(path, Encoding.UTF8)) {
+            int tab = line.IndexOf('\t');
+            if (tab <= 0) continue;
+            int id;
+            if (int.TryParse(line.Substring(0, tab), out id)) {
+                string rest = line.Substring(tab + 1);
+                int tab2 = rest.IndexOf('\t');
+                string nm = (tab2 > 0 ? rest.Substring(0, tab2) : rest).Trim();
+                if (nm.Length > 0 && (overwrite || !dest.ContainsKey(id))) dest[id] = nm;
+            }
+        }
+    }
+
+    public static int ResolveUnresolvedOnline() {
+        if (UnresolvedItemIds.Count == 0) return 0;
+        ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
+        int resolved = 0;
+        var toCheck = UnresolvedItemIds.ToList();
+        var newlyResolved = new List<string>();
+        var stillMissing = new List<int>();
+        var rxName = new Regex(@"""name""\s*:\s*""([^""]+)""", RegexOptions.Compiled);
+
+        using (var wc = new WebClient()) {
+            wc.Encoding = Encoding.UTF8;
+            wc.Headers.Add("User-Agent", "WowForeverRaidAudit/1.0");
+            foreach (int id in toCheck) {
+                bool ok = false;
+                try {
+                    string json = wc.DownloadString("https://nether.wowhead.com/classic/tooltip/item/" + id);
+                    var m = rxName.Match(json);
+                    if (m.Success) {
+                        string nm = Regex.Unescape(m.Groups[1].Value).Trim();
+                        if (nm.Length > 0) {
+                            lock (loadLock) { itemNames[id] = nm; UnresolvedItemIds.Remove(id); }
+                            newlyResolved.Add(id + "\t" + nm);
+                            resolved++;
+                            ok = true;
+                        }
+                    }
+                } catch { }
+                if (!ok) stillMissing.Add(id);
+            }
+        }
+        if (newlyResolved.Count > 0) {
+            try { File.AppendAllLines(Path.Combine(AppDir, "custom_items.tsv"), newlyResolved, Encoding.UTF8); } catch { }
+        }
+        WriteUnresolvedLog(stillMissing);
+        return resolved;
+    }
+
+    public static void WriteUnresolvedLog(IEnumerable<int> ids) {
+        try {
+            string p = Path.Combine(AppDir, "unresolved_items.txt");
+            var list = ids.Distinct().OrderBy(x => x).ToList();
+            if (list.Count == 0) {
+                if (File.Exists(p)) File.Delete(p);
+                return;
+            }
+            var lines = new List<string> {
+                "# Unresolved WoW Forever Item IDs (" + DateTime.Now.ToString("yyyy-MM-dd HH:mm") + ")",
+                "# Click 'Sync Forever DB' in the app to pull latest wago.tools wowf build, or add '<ID><TAB><Name>' to custom_items.tsv"
+            };
+            foreach (int id in list) lines.Add(id.ToString());
+            File.WriteAllLines(p, lines, Encoding.UTF8);
+        } catch { }
+    }
+
+    public static string SyncFromWagoTools(string referencePath) {
+        ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
+        using (var wc = new WebClient()) {
+            wc.Encoding = Encoding.UTF8;
+            wc.Headers.Add("User-Agent", "WowForeverRaidAudit/1.0");
+            string buildsJson = wc.DownloadString("https://wago.tools/api/builds");
+            var m = Regex.Match(buildsJson, @"""wowf""\s*:\s*\[\s*\{[^}]*""version""\s*:\s*""([^""]+)""");
+            string build = m.Success ? m.Groups[1].Value : "1.60.1.71542";
+
+            string enchCsv = wc.DownloadString("https://wago.tools/db2/SpellItemEnchantment/csv?build=" + build);
+            int enchCnt = WriteEnchantsTsvFromCsv(enchCsv, Path.Combine(AppDir, "wowf_enchants.tsv"));
+
+            string itemCsv = wc.DownloadString("https://wago.tools/db2/ItemSparse/csv?build=" + build);
+            int itemCnt = WriteItemsTsvFromCsv(itemCsv, Path.Combine(AppDir, "wowf_items.tsv"));
+
+            Reset();
+            EnsureLoaded(referencePath);
+            return string.Format("Synced WoW Forever {0}: {1:N0} DB2 items + {2:N0} enchants ({3:N0} total items with DBCache/AddOns).", build, itemCnt, enchCnt, TotalItemsLoaded);
+        }
+    }
+
+    private static List<string> ParseCsvRow(string line) {
+        var res = new List<string>(); int i = 0;
+        while (i <= line.Length) {
+            if (i < line.Length && line[i] == '"') {
+                i++; var sb = new StringBuilder();
+                while (i < line.Length) {
+                    if (line[i] == '"') { if (i + 1 < line.Length && line[i + 1] == '"') { sb.Append('"'); i += 2; } else { i++; break; } }
+                    else sb.Append(line[i++]);
+                }
+                res.Add(sb.ToString());
+                if (i < line.Length && line[i] == ',') i++; else break;
+            } else {
+                int st = i; while (i < line.Length && line[i] != ',') i++;
+                res.Add(line.Substring(st, i - st));
+                if (i < line.Length && line[i] == ',') i++; else break;
+            }
+        }
+        return res;
+    }
+
+    private static int WriteEnchantsTsvFromCsv(string csv, string outPath) {
+        int cnt = 0;
+        using (var sr = new StringReader(csv))
+        using (var sw = new StreamWriter(outPath, false, Encoding.UTF8)) {
+            string hdr = sr.ReadLine(); if (hdr == null) return 0;
+            var cols = ParseCsvRow(hdr);
+            int iId = cols.IndexOf("ID"), iNm = cols.IndexOf("Name_lang");
+            int iP0 = cols.IndexOf("EffectPointsMin_0"), iP1 = cols.IndexOf("EffectPointsMin_1"), iP2 = cols.IndexOf("EffectPointsMin_2");
+            string line;
+            while ((line = sr.ReadLine()) != null) {
+                while ((line.Length - line.Replace("\"", "").Length) % 2 != 0) { string n = sr.ReadLine(); if (n == null) break; line += " " + n; }
+                var f = ParseCsvRow(line);
+                if (f.Count <= Math.Max(iNm, iP2)) continue;
+                string id = f[iId].Trim();
+                string nm = f[iNm].Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ').Trim();
+                if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(nm)) continue;
+                nm = nm.Replace("$k1", f[iP0]).Replace("$k2", f[iP1]).Replace("$k3", f[iP2]).Replace("$i", f[iP0]);
+                sw.WriteLine(id + "\t" + nm);
+                cnt++;
+            }
+        }
+        return cnt;
+    }
+
+    private static int WriteItemsTsvFromCsv(string csv, string outPath) {
+        int cnt = 0;
+        using (var sr = new StringReader(csv))
+        using (var sw = new StreamWriter(outPath, false, Encoding.UTF8)) {
+            string hdr = sr.ReadLine(); if (hdr == null) return 0;
+            var cols = ParseCsvRow(hdr);
+            int iId = cols.IndexOf("ID"), iNm = cols.IndexOf("Display_lang");
+            string line;
+            while ((line = sr.ReadLine()) != null) {
+                while ((line.Length - line.Replace("\"", "").Length) % 2 != 0) { string n = sr.ReadLine(); if (n == null) break; line += " " + n; }
+                var f = ParseCsvRow(line);
+                if (f.Count <= iNm) continue;
+                string id = f[iId].Trim();
+                string nm = f[iNm].Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ').Trim();
+                if (string.IsNullOrEmpty(id) || string.IsNullOrEmpty(nm)) continue;
+                sw.WriteLine(id + "\t" + nm);
+                cnt++;
+            }
+        }
+        return cnt;
+    }
+
+    private static void ParseDbCache(string path) {
+        try {
+            byte[] b = File.ReadAllBytes(path);
+            for (int i = 44; i <= b.Length - 28; i++) {
+                if (b[i] == 0x58 && b[i + 1] == 0x46 && b[i + 2] == 0x54 && b[i + 3] == 0x48) { // "XFTH"
+                    uint th = BitConverter.ToUInt32(b, i + 16);
+                    int id = BitConverter.ToInt32(b, i + 20);
+                    int sz = BitConverter.ToInt32(b, i + 24);
+                    if (sz > 8 && sz < 5000 && i + 28 + sz <= b.Length) {
+                        if (th == 0x919BE54E) { // ItemSparse: 4B prefix + 4 null-terminated strings (Desc, Disp3, Disp2, Disp1) + Display_lang
+                            int pos = i + 32;
+                            int limit = i + 28 + sz;
+                            for (int skip = 0; skip < 4 && pos < limit; skip++) {
+                                while (pos < limit && b[pos] != 0) pos++;
+                                pos++;
+                            }
+                            if (pos < limit) {
+                                int end = pos;
+                                while (end < limit && b[end] != 0) end++;
+                                if (end > pos) {
+                                    string nm = Encoding.UTF8.GetString(b, pos, end - pos);
+                                    if (nm.Length >= 2 && nm.Length <= 80 && !itemNames.ContainsKey(id))
+                                        itemNames[id] = nm;
+                                }
+                            }
+                        } else if (th == 0x198E28B5) { // ItemSearchName: 4B prefix + Display_lang
+                            int ns = i + 32;
+                            if (ns < i + 28 + sz) {
+                                int end = ns;
+                                while (end < i + 28 + sz && b[end] != 0) end++;
+                                if (end > ns) {
+                                    string nm = Encoding.UTF8.GetString(b, ns, end - ns);
+                                    if (nm.Length >= 2 && nm.Length <= 80 && !itemNames.ContainsKey(id))
+                                        itemNames[id] = nm;
+                                }
+                            }
+                        } else if (th == 0xE05AC589) { // SpellItemEnchantment
+                            int ns = i + 32;
+                            if (ns < i + 28 + sz) {
+                                int end = ns;
+                                while (end < i + 28 + sz && b[end] != 0) end++;
+                                if (end > ns) {
+                                    string nm = Encoding.UTF8.GetString(b, ns, end - ns);
+                                    if (nm.Length >= 2 && nm.Length <= 80) dbCacheEnchants[id] = nm;
+                                }
+                            }
+                        }
+                    }
+                    if (sz >= 0 && sz < 100000) i += 27 + sz;
+                }
+            }
+        } catch { }
+    }
+
+    public static string GetItemName(int itemId) {
+        if (itemId <= 0) return "(Empty)";
+        string nm;
+        if (itemNames != null && itemNames.TryGetValue(itemId, out nm)) return nm;
+        UnresolvedItemIds.Add(itemId);
+        return "Item #" + itemId;
+    }
+
+    private static readonly Dictionary<int, string> PermEnchants = new Dictionary<int, string> {
+        // Head / Legs Arcanums & Librams
+        {2543, "Arcanum of Rapidity (+1% Haste)"},
+        {2544, "Arcanum of Focus (+8 Spell Power)"},
+        {2545, "Arcanum of Protection (+1% Dodge)"},
+        {1506, "Lesser Arcanum of Voracity (+8 Str)"},
+        {1508, "Lesser Arcanum of Voracity (+8 Agi)"},
+        {1509, "Lesser Arcanum of Voracity (+8 Int)"},
+        {1510, "Lesser Arcanum of Voracity (+8 Spi)"},
+        {1503, "Lesser Arcanum of Constitution (+100 HP)"},
+        {1504, "Lesser Arcanum of Resilience (+125 Armor)"},
+        {1505, "Lesser Arcanum of Rumination (+150 Mana)"},
+        // Shoulders (AD / ZG)
+        {2486, "Chromatic Mantle of the Dawn (+5 All Res)"},
+        {2487, "Mantle of the Dawn (+5 Shadow Res)"},
+        {2488, "Mantle of the Dawn (+5 Fire/Nature/Frost Res)"},
+        // Chest
+        {1891, "Greater Stats (+4 All Stats)"},
+        {928,  "Stats (+3 All Stats)"},
+        {1892, "Major Health (+100 HP)"},
+        {1893, "Major Mana (+100 Mana)"},
+        // Back
+        {7667, "Enchant Cloak - Agility (Forever)"},
+        {1888, "Greater Resistance (+5 All Res)"},
+        {1889, "Superior Defense (+70 Armor)"},
+        {849,  "Lesser Agility (+3 Agi)"},
+        {2463, "Fire Resistance (+7 Fire Res)"},
+        // Wrist
+        {1886, "Superior Stamina (+9 Stam)"},
+        {1885, "Superior Strength (+9 Str)"},
+        {1884, "Superior Spirit (+9 Spi)"},
+        {1883, "Greater Intellect (+7 Int)"},
+        {2566, "Healing Power (+24 Healing)"},
+        {2565, "Mana Regeneration (+4 MP5)"},
+        {929,  "Greater Stamina (+7 Stam)"},
+        {856,  "Strength (+5 Str)"},
+        {904,  "Agility (+5 Agi)"},
+        {925,  "Intellect (+5 Int)"},
+        {254,  "Minor Health (+5 HP)"},
+        // Hands
+        {931,  "Minor Haste (+1% Attack Speed)"},
+        {1887, "Greater Agility (+7 Agi)"},
+        {927,  "Greater Strength (+7 Str)"},
+        {865,  "Skinning (+5)"},
+        {906,  "Mining (+5)"},
+        {909,  "Herbalism (+5)"},
+        {930,  "Riding Skill (+2% Mount)"},
+        // Feet
+        {911,  "Minor Speed"},
+        {18870,"Greater Agility (+7 Agi)"},
+        // Weapons & Shields & Ranged
+        {1900, "Crusader"},
+        {1894, "Icy Chill"},
+        {1897, "Impact (+5 Dmg)"},
+        {1898, "Lifestealing"},
+        {1899, "Unholy Weapon"},
+        {1903, "Major Spirit (+9 Spi)"},
+        {1904, "Major Intellect (+9 Int)"},
+        {2504, "Spell Power (+30 SP)"},
+        {2505, "Healing Power (+55 Heal)"},
+        {2563, "Strength (+15 Str)"},
+        {2564, "Agility (+15 Agi)"},
+        {2567, "Mighty Spirit (+20 Spi)"},
+        {2568, "Mighty Intellect (+22 Int)"},
+        {2646, "Agility (+25 Agi 2H)"},
+        {1704, "Thorium Shield Spike"},
+        {1890, "Superior Spirit (+9 Spi Shield)"},
+        {9290, "Greater Stamina (+7 Stam Shield)"},
+        {664,  "Sniper Scope (+7 Ranged Dmg)"},
+        {2523, "Biznicks 247x128 Accurascope (+3% Hit)"}
+    };
+
+    private static readonly Dictionary<int, string> TempEnchants = new Dictionary<int, string> {
+        {2627, "Wizard Oil"},
+        {2625, "Lesser Mana Oil"},
+        {2629, "Brilliant Mana Oil"},
+        {2628, "Brilliant Wizard Oil"},
+        {25,   "Shadow Oil"},
+        {26,   "Frost Oil"},
+        {2506, "Elemental Sharpening Stone"},
+        {1643, "Dense Sharpening Stone"},
+        {483,  "Solid Sharpening Stone"},
+        {1703, "Dense Weightstone"},
+        {484,  "Solid Weightstone"},
+        {2684, "Consecrated Sharpening Stone"},
+        {625,  "Instant Poison VI"},
+        {627,  "Deadly Poison IV"},
+        {706,  "Wound Poison IV"},
+        {1003, "Flametongue Weapon"},
+        {1669, "Windfury Weapon"},
+        {503,  "Rockbiter Weapon"}
+    };
+
+    public static string GetPermEnchantName(int enchId, int slotIndex) {
+        if (enchId <= 0) return "";
+        string nm;
+        // Prefer exact WoW Forever DB2 SpellItemEnchantment text (with resolved stat numbers!), then DBCache, then Classic fallback
+        if (tsvEnchants != null && tsvEnchants.TryGetValue(enchId, out nm)) return nm;
+        if (dbCacheEnchants != null && dbCacheEnchants.TryGetValue(enchId, out nm)) return nm;
+        if (PermEnchants.TryGetValue(enchId, out nm)) return nm;
+        if (enchId >= 8488 && enchId <= 8493) return "Forever Armor Kit/Ench (#" + enchId + ")";
+        if (enchId >= 7000) return "Forever Enchant (#" + enchId + ")";
+        return "Enchant #" + enchId;
+    }
+
+    public static string GetTempEnchantName(int tempId) {
+        if (tempId <= 0) return "";
+        string nm;
+        if (TempEnchants.TryGetValue(tempId, out nm)) return nm;
+        if (tsvEnchants != null && tsvEnchants.TryGetValue(tempId, out nm)) return nm;
+        return "Temp #" + tempId;
+    }
+}
+
+public class RaiderResult {
+    public int Rank;
+    public string Name;
+    public string ClassName;
+    public string Role;
+    public string BaseRole;
+    public int Pulls;
+    // Consume Spend
+    public double TotalG;
+    public double PerPullG;
+    public double FlaskG;
+    public double ElixirG;
+    public double PotionG;
+    public double MiscG;
+    public string TopItems;
+    // Raid Hygiene / Behavior Audit (Main Spec)
+    public int IssueScore;
+    public string Grade;
+    public int MainPulls;
+    public int MissingEnchCount;
+    public string MissingEnchants;
+    public int BadGearPulls;
+    public string BadGearNotes;
+    public int UnflaskedPulls;
+    public int NoElixirPulls;
+    public int TotalPotionsUsed;
+    public int BossDeaths;
+    public int FirstDeaths;
+    public int NoDefDeaths;
+    // Flex / Offspec Audit (judged separately!)
+    public int FlexPulls;
+    public string FlexEncounters;
+    public string FlexGrade;
+    public string FlexSummary;
+    // Detailed per-raider breakdown
+    public List<ConsumeDetail> Consumes = new List<ConsumeDetail>();
+    public List<GearSlotDetail> GearSlots = new List<GearSlotDetail>();
+    public List<GearSlotDetail> FlexGearSlots = new List<GearSlotDetail>();
+    public List<string> UnflaskedEncounters = new List<string>();
+    public List<string> NoDefDeathEncounters = new List<string>();
+}
+
+public class AuditSummary {
+    public List<RaiderResult> Rows = new List<RaiderResult>();
+    public List<string> ZonesFound = new List<string>();
+    public Dictionary<string, int> Encounters = new Dictionary<string, int>();
+    public double GuildTotalG;
+    public int TotalPulls;
+    public int TotalBadGearPulls;
+    public int TotalUnflaskedPulls;
+    public int TotalMissingEnchRaiders;
+    public int TotalNoDefDeaths;
+}
+
+public static class AuditEngine {
+    // Known non-raid / accidental / farming / PvP trinkets & items (with clear reason!)
+    private static readonly Dictionary<int, string> KnownBadItems = new Dictionary<int, string> {
+        {11122, "Carrot on a Stick [Mount speed trinket]"},
+        {12846, "Argent Dawn Commission [Scourgestone farming trinket]"},
+        {13209, "Seal of the Dawn [Undead-only trinket]"},
+        {19812, "Rune of the Dawn [Undead-only trinket]"},
+        {2820,  "Nifty Stopwatch [Leveling run-speed trinket]"},
+        {19141, "Luffa [Bleed-removal utility trinket]"},
+        {4984,  "Skull of Impending Doom [Self-damage sprint offhand]"},
+        {1713,  "Ankh of Life [Level 40 trinket]"},
+        {10726, "Gnomish Mind Control Cap [PvP/gimmick helm]"},
+        {14022, "Barov Peasant Caller [Utility/meme trinket]"},
+        {6256,  "Fishing Pole [Profession tool]"}, {6365, "Strong Fishing Pole [Profession tool]"}, {6367, "Big Iron Fishing Pole [Profession tool]"},
+        {19022, "Nat Pagle's Fishing Pole [Profession tool]"}, {19970, "Arcanite Fishing Pole [Profession tool]"},
+        {7005,  "Skinning Knife [Profession tool]"}, {2901, "Mining Pick [Profession tool]"},
+        // PvP Insignias
+        {18834, "Insignia of the Horde [PvP trinket]"}, {18845, "Insignia of the Horde [PvP trinket]"}, {18846, "Insignia of the Horde [PvP trinket]"},
+        {18849, "Insignia of the Horde [PvP trinket]"}, {18850, "Insignia of the Horde [PvP trinket]"}, {18851, "Insignia of the Horde [PvP trinket]"},
+        {18852, "Insignia of the Horde [PvP trinket]"}, {18853, "Insignia of the Horde [PvP trinket]"}, {18854, "Insignia of the Alliance [PvP trinket]"},
+        {18856, "Insignia of the Alliance [PvP trinket]"}, {18857, "Insignia of the Alliance [PvP trinket]"}, {18858, "Insignia of the Alliance [PvP trinket]"},
+        {18859, "Insignia of the Alliance [PvP trinket]"}, {18862, "Insignia of the Alliance [PvP trinket]"}, {18863, "Insignia of the Alliance [PvP trinket]"},
+        {18864, "Insignia of the Alliance [PvP trinket]"}
+    };
+
+    // Legitimate low-ilvl BiS exceptions (don't flag as low-ilvl)
+    private static readonly HashSet<int> LowIlvlWhitelist = new HashSet<int> {
+        8345,  // Wolfshead Helm
+        14551, // Edgemaster's Handguards
+        11815, // Hand of Justice
+        13965, // Blackhand's Breadth
+        12930, // Briarwood Reed
+        19120, // Rune of the Guard Captain
+        20130, // Diamond Flask
+        17774, // Mark of the Chosen
+        10725, // Gnomish Battle Chicken
+        10455, // Chained Essence of Eranikus (legit AoE add-kiting threat/damage trinket)
+        18639, // Ultra-Flash Shadow Reflector
+        18638, // Hyper-Radiant Flame Reflector
+        18634, // Gyrofreeze Ice Reflector
+        249398 // Forever low-ilvl Relic/Totem
+    };
+
+    public static Dictionary<string, SpellDef> BuildSpellMap(bool includeDemonicRune) {
+        var m = new Dictionary<string, SpellDef> {
+            // Flasks
+            {"17628",   new SpellDef("Flask of Supreme Power","13512","Flask",1,194000)},
+            {"17627",   new SpellDef("Flask of Distilled Wisdom","13511","Flask",1,207400)},
+            {"17626",   new SpellDef("Flask of the Titans","13510","Flask",1,189800)},
+            {"17629",   new SpellDef("Flask of Chromatic Resistance","13513","Flask",1,148800)},
+            {"1293741", new SpellDef("Flask of Natural Aggression","274274","Flask",1,422200)},
+            {"1293742", new SpellDef("Flask of Natural Precision","274275","Flask",1,338700)},
+            {"1293740", new SpellDef("Flask of Natural Accuracy","274273","Flask",1,499900)},
+            {"1293743", new SpellDef("Flask of Natural Swiftness","274276","Flask",1,400000)},
+            // Potions
+            {"17531",   new SpellDef("Major Mana Potion","13444","Potion",1,12200)},
+            {"17530",   new SpellDef("Superior Mana Potion","13443","Potion",1,3500)},
+            {"11903",   new SpellDef("Greater Mana Potion","6149","Potion",1,1500)},
+            {"1251932", new SpellDef("Major Spellblasting Potion","250937","Potion",1,11800)},
+            {"1251931", new SpellDef("Superior Spellblasting Potion","250936","Potion",1,5993)},
+            {"1251936", new SpellDef("Frenzy Potion","250940","Potion",1,1439)},
+            {"1251937", new SpellDef("Greater Frenzy Potion","250941","Potion",1,5268)},
+            {"1251938", new SpellDef("Superior Frenzy Potion","250942","Potion",1,8799)},
+            {"1251939", new SpellDef("Major Frenzy Potion","250943","Potion",1,9999)},
+            {"17528",   new SpellDef("Mighty Rage Potion","13442","Potion",1,9000)},
+            {"6613",    new SpellDef("Great Rage Potion","5633","Potion",1,2500)},
+            {"17534",   new SpellDef("Major Healing Potion","13446","Potion",1,2999)},
+            {"17540",   new SpellDef("Greater Stoneshield Potion","13455","Potion",1,3100)},
+            {"17549",   new SpellDef("Greater Arcane Prot Pot","13461","Potion",1,7090)},
+            {"17546",   new SpellDef("Greater Nature Prot Pot","13458","Potion",1,12466)},
+            {"17543",   new SpellDef("Greater Fire Prot Pot","13457","Potion",1,6995)},
+            {"17544",   new SpellDef("Greater Frost Prot Pot","13456","Potion",1,5096)},
+            {"17548",   new SpellDef("Greater Shadow Prot Pot","13459","Potion",1,12500)},
+            {"7254",    new SpellDef("Nature Protection Potion","6052","Potion",1,1500)},
+            {"3169",    new SpellDef("Limited Invuln Potion","3387","Potion",1,7992)},
+            {"6615",    new SpellDef("Free Action Potion","5634","Potion",1,5000)},
+            // Elixirs
+            {"17538",   new SpellDef("Elixir of the Mongoose","13452","Elixir",1,5668)},
+            {"17539",   new SpellDef("Greater Arcane Elixir","13454","Elixir",1,11500)},
+            {"11390",   new SpellDef("Arcane Elixir","9155","Elixir",1,2000)},
+            {"11405",   new SpellDef("Elixir of Giants / Gr. Str","9206","Elixir",1,5800)},
+            {"11474",   new SpellDef("Elixir of Shadow Power","9264","Elixir",1,7500)},
+            {"7844",    new SpellDef("Elixir of Fire Power","6373","Elixir",1,2899)},
+            {"1250948", new SpellDef("Greater Mageblood Elixir","250341","Elixir",1,8344)},
+            {"1250944", new SpellDef("Lesser Mageblood Elixir","20007","Elixir",1,3000)},
+            {"1250931", new SpellDef("Elixir of Greater Fortitude","250335","Elixir",1,4754)},
+            {"1250928", new SpellDef("Elixir of Fortitude","250334","Elixir",1,2000)},
+            {"1250920", new SpellDef("Elixir of the Phalanx","250330","Elixir",1,5685)},
+            {"1250926", new SpellDef("Greater Cleric's Elixir","250333","Elixir",1,4500)},
+            {"1250972", new SpellDef("Elixir of Nature Power","250343","Elixir",1,7511)},
+            {"1250941", new SpellDef("Elixir of Sages","250338","Elixir",1,14000)},
+            {"1250932", new SpellDef("Elixir of Wicked Regen","250336","Elixir",1,4500)},
+            {"1245249", new SpellDef("Elixir of Minor Force","247755","Elixir",1,100)},
+            {"3223",    new SpellDef("Troll's Blood Elixir","3388","Elixir",1,1000)},
+            {"11348",   new SpellDef("Elixir of Superior Defense","13445","Elixir",1,2000)},
+            // Jujus (priced via 1:1 tradeable Winterspring E'ko item IDs!)
+            {"16323",   new SpellDef("Juju Power","12431","Elixir",1,9100)},
+            {"16329",   new SpellDef("Juju Might","12436","Elixir",1,39600)},
+            {"16326",   new SpellDef("Juju Ember","12432","Elixir",1,9800)},
+            {"16325",   new SpellDef("Juju Chill","12434","Elixir",1,18400)},
+            {"16322",   new SpellDef("Juju Flurry","12430","Elixir",1,3000)},
+            {"16327",   new SpellDef("Juju Guile","12433","Elixir",1,1500)},
+            {"16321",   new SpellDef("Juju Escape","12435","Elixir",1,1500)},
+            // Misc / Runes / Oils / Sharpening & Weightstones
+            {"27869",   new SpellDef("Dark Rune","20520","Misc",1,41000)},
+            {"17038",   new SpellDef("Winterfall Firewater","12820","Misc",1,12500)},
+            {"25804",   new SpellDef("Rumsey Rum Black Label","21151","Misc",1,3700)},
+            {"22790",   new SpellDef("Kreeg's Stout Beatdown","18284","Misc",1,1500)},
+            {"25121",   new SpellDef("Wizard Oil","20750","Misc",5,10900)},
+            {"25120",   new SpellDef("Lesser Mana Oil","20747","Misc",5,3100)},
+            {"3594",    new SpellDef("Shadow Oil","3824","Misc",1,5200)},
+            {"22756",   new SpellDef("Elemental Sharpening Stone","18262","Misc",1,34400)},
+            {"16138",   new SpellDef("Dense Sharpening Stone","12404","Misc",1,1055)},
+            {"9900",    new SpellDef("Solid Sharpening Stone","7964","Misc",1,525)},
+            {"16622",   new SpellDef("Dense Weightstone","12643","Misc",1,992)},
+            {"9904",    new SpellDef("Solid Weightstone","7965","Misc",1,335)},
+            {"28891",   new SpellDef("Consecrated Sharpening Stone","23122","Misc",1,5000)},
+            {"13241",   new SpellDef("Goblin Sapper Charge","10646","Misc",1,5687)},
+            {"23063",   new SpellDef("Dense Dynamite","18641","Misc",1,3000)},
+            {"9512",    new SpellDef("Thistle Tea","7676","Misc",1,699)}
+        };
+        if (includeDemonicRune) m["16666"] = new SpellDef("Demonic Rune","20520","Misc",1,41000);
+        return m;
+    }
+
+    private class PullGearSnapshot {
+        public string Encounter;
+        public int[] ItemIds = new int[19];
+        public int[] ItemLevels = new int[19];
+        public int[] PermEnchs = new int[19];
+        public int[] TempEnchs = new int[19];
+        public bool IsFlex;
+    }
+
+    private class InternalRaider {
+        public string Guid, Name, ClassName, Role;
+        public int Pulls, HunterShots;
+        public Dictionary<string, int> SpellCounts = new Dictionary<string, int>();
+        public Dictionary<string, int> AllSpells = new Dictionary<string, int>();
+        // Hygiene fields
+        public List<PullGearSnapshot> PullSnapshots = new List<PullGearSnapshot>();
+        public int UnflaskedPulls = 0;
+        public int NoElixirPulls = 0;
+        public int BossDeaths = 0;
+        public int FirstDeaths = 0;
+        public int NoDefDeaths = 0;
+        public DateTime LastDefensiveTime = DateTime.MinValue;
+        public DateTime LastFlaskSeenTime = DateTime.MinValue;
+        public Dictionary<string, DateTime> LastTempCredited = new Dictionary<string, DateTime>(); // key -> last credited time (30m dedupe)
+        public Dictionary<string, DateTime> LastJujuCredited = new Dictionary<string, DateTime>(); // spellId -> last credited time (30m dedupe)
+        public List<string> UnflaskedEncounters = new List<string>();
+        public List<string> NoDefDeathEncounters = new List<string>();
+    }
+
+    public static long GetPrice(Dictionary<string, AuctionatorEntry> db, string itemId, int charges, long fallback, int priceDay) {
+        double raw = fallback;
+        AuctionatorEntry e;
+        if (db.TryGetValue(itemId, out e)) {
+            if (priceDay > 0) {
+                if (e.Low.ContainsKey(priceDay)) raw = e.Low[priceDay];
+                else if (e.High.ContainsKey(priceDay)) raw = e.High[priceDay];
+                else if (e.LatestMin > 0) raw = e.LatestMin;
+            } else if (e.LatestMin > 0) {
+                raw = e.LatestMin;
+            }
+        }
+        return (long)Math.Round(raw / charges);
+    }
+
+    private static DateTime ParseLogTime(string ts) {
+        // Format: "12/10/2026 19:15:49.939-6"
+        int dash = ts.LastIndexOf('-');
+        int plus = ts.LastIndexOf('+');
+        int cut = Math.Max(dash, plus);
+        string core = cut > 10 ? ts.Substring(0, cut) : ts;
+        DateTime dt;
+        if (DateTime.TryParse(core, out dt)) return dt;
+        return DateTime.MinValue;
+    }
+
+    public static AuditSummary Run(string logPath, Dictionary<string, AuctionatorEntry> priceDb, string zoneMode, string ammoMode, bool hideAmmoName, bool demonicAsDark, int priceDay) {
+        LocalGameData.UnresolvedItemIds.Clear();
+        LocalGameData.EnsureLoaded(logPath);
+
+        var allowedZones = new HashSet<string>();
+        if (zoneMode == "Hyjal") { allowedZones.Add("Hyjal Summit"); allowedZones.Add("The Rootspire"); }
+        else if (zoneMode == "Barrow") { allowedZones.Add("The Barrow Deeps"); }
+        else if (zoneMode == "Onyxia") { allowedZones.Add("Onyxia's Lair"); }
+        else { allowedZones.Add("Hyjal Summit"); allowedZones.Add("The Rootspire"); allowedZones.Add("The Barrow Deeps"); allowedZones.Add("Onyxia's Lair"); }
+
+        var spellMap = BuildSpellMap(demonicAsDark);
+        var flaskCastIds = new HashSet<string> { "17628","17627","17626","17629","1293741","1293742","1293740","1293743" };
+        // Includes COMBATANT_INFO buff IDs for Classic Flasks + WoW Forever Natural Flasks
+        var flaskBuffIds = new HashSet<string> { "17628","17627","17626","17629","1293741","1293742","1293740","1293743","1248406","1248420","1248422","1248424" };
+        var elixirBuffIds = new HashSet<string>();
+        foreach (var kv in spellMap) if (kv.Value.Category == "Elixir") elixirBuffIds.Add(kv.Key);
+        elixirBuffIds.Add("17038"); // Winterfall Firewater
+        var jujuIds = new HashSet<string> { "16321","16322","16323","16325","16326","16327","16329" };
+        // Map COMBATANT_INFO weapon tempEnchantId -> apply SpellID in spellMap
+        var tempEnchToSpell = new Dictionary<int, string> {
+            {2506, "22756"}, // Elemental Sharpening Stone
+            {1643, "16138"}, // Dense Sharpening Stone (Sharpen Blade V)
+            {483,  "9900"},  // Solid Sharpening Stone (Sharpen Blade IV)
+            {1703, "16622"}, // Dense Weightstone (Enhance Blunt Weapon V)
+            {484,  "9904"},  // Solid Weightstone (Enhance Blunt Weapon IV)
+            {2684, "28891"}  // Consecrated Sharpening Stone
+        };
+
+        // Defensive / life-saving spells (Healthstones, Healing Pots, LIP, Whipper Root, Ice Block, Divine Shield, Barkskin, Last Stand, Shield Wall, Evasion, Feign)
+        var defensiveNames = new HashSet<string> {
+            "Major Healing Potion", "Healing Potion", "Greater Healing Potion", "Major Discolored Healing Potion",
+            "Healthstone", "Major Healthstone", "Greater Healthstone", "Master Healthstone",
+            "Limited Invulnerability Potion", "Invulnerability", "Whipper Root Tuber",
+            "Divine Shield", "Divine Protection", "Ice Block", "Shield Wall", "Last Stand", "Evasion", "Barkskin", "Frenzied Regeneration", "Nature's Swiftness"
+        };
+
+        var unitPrices = new Dictionary<string, long>();
+        foreach (var kv in spellMap) unitPrices[kv.Key] = GetPrice(priceDb, kv.Value.ItemId, kv.Value.Charges, kv.Value.FallbackCopper, priceDay);
+
+        long ammoPrice = 0;
+        string ammoLabel = hideAmmoName ? "Ammo" : "Thorium Headed Arrow";
+        if (ammoMode == "Swiftfeather") {
+            ammoPrice = GetPrice(priceDb, "274387", 1, 268, priceDay);
+            if (!hideAmmoName) ammoLabel = "Swiftfeather Arrow";
+        } else if (ammoMode == "Thorium") {
+            ammoPrice = GetPrice(priceDb, "18042", 1, 35, priceDay);
+        }
+
+        string[] slotNames = { "Head","Neck","Shoulder","Shirt","Chest","Waist","Legs","Feet","Wrist","Hands","Finger1","Finger2","Trinket1","Trinket2","Back","MainHand","OffHand","Ranged","Tabard" };
+        int[] coreEnchSlots = { 4, 7, 8, 9, 14, 15 }; // Chest, Feet, Wrist, Hands, Back, MainHand
+        int[] headLegSlots = { 0, 6 };                // Head, Legs
+        int[] requiredSlots = { 0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+
+        var summary = new AuditSummary();
+        var raiders = new Dictionary<string, InternalRaider>();
+        var guidToName = new Dictionary<string, string>();
+        var zonesSeen = new HashSet<string>();
+
+        // Pass 1: Roster & Encounters
+        bool inZone = false;
+        using (var sr = new StreamReader(logPath)) {
+            string line;
+            while ((line = sr.ReadLine()) != null) {
+                int sp = line.IndexOf("  "); if (sp < 0) continue;
+                string rest = line.Substring(sp + 2);
+                if (rest.StartsWith("ZONE_CHANGE,")) {
+                    var f = SplitCsv(rest, 4);
+                    if (f.Count >= 3) {
+                        inZone = allowedZones.Contains(f[2]);
+                        if (inZone && zonesSeen.Add(f[2])) summary.ZonesFound.Add(f[2]);
+                    }
+                    continue;
+                }
+                if (!inZone) continue;
+                if (rest.StartsWith("ENCOUNTER_START,")) {
+                    var f = SplitCsv(rest, 4);
+                    string enc = f.Count > 2 ? f[2] : "Unknown";
+                    if (!summary.Encounters.ContainsKey(enc)) summary.Encounters[enc] = 0;
+                    summary.Encounters[enc]++;
+                    summary.TotalPulls++;
+                } else if (rest.StartsWith("COMBATANT_INFO,")) {
+                    var f = SplitCsv(rest, 3);
+                    if (f.Count > 1 && f[1].StartsWith("Player-")) {
+                        string g = f[1];
+                        if (!raiders.ContainsKey(g)) raiders[g] = new InternalRaider { Guid = g, Name = g };
+                        raiders[g].Pulls++;
+                    }
+                } else if (rest.StartsWith("SPELL_") || rest.StartsWith("SWING_") || rest.StartsWith("RANGE_")) {
+                    var f = SplitCsv(rest, 4);
+                    if (f.Count >= 3 && f[1].StartsWith("Player-") && !guidToName.ContainsKey(f[1]))
+                        guidToName[f[1]] = f[2];
+                }
+            }
+        }
+        foreach (var r in raiders.Values) {
+            if (guidToName.ContainsKey(r.Guid)) r.Name = StripRealm(guidToName[r.Guid]);
+        }
+
+        // Pass 2: Casts, Auras, Gear/Enchants/Trinkets, Unflasked pulls, Boss Deaths
+        inZone = false;
+        bool inEncounter = false;
+        string currentEnc = "";
+        int encounterDeaths = 0;
+        var castFlask = new HashSet<string>();
+        var preFlaskAdded = new HashSet<string>();
+        var rangeHits = new Dictionary<string, int>();
+        var gearItemRegex = new Regex(@"\((\d+),(\d+),\(([^)]*)\),\([^)]*\),\([^)]*\)\)", RegexOptions.Compiled);
+        var bracketRegex = new Regex(@"\[[^\]]*\]", RegexOptions.Compiled);
+
+        using (var sr = new StreamReader(logPath)) {
+            string line;
+            while ((line = sr.ReadLine()) != null) {
+                int sp = line.IndexOf("  "); if (sp < 0) continue;
+                string tsStr = line.Substring(0, sp);
+                string rest = line.Substring(sp + 2);
+
+                if (rest.StartsWith("ZONE_CHANGE,")) {
+                    var f = SplitCsv(rest, 4);
+                    inZone = (f.Count >= 3 && allowedZones.Contains(f[2]));
+                    if (!inZone) inEncounter = false;
+                    continue;
+                }
+                if (!inZone) continue;
+
+                if (rest.StartsWith("ENCOUNTER_START,")) {
+                    var f = SplitCsv(rest, 4);
+                    inEncounter = true;
+                    currentEnc = f.Count > 2 ? f[2] : "Boss";
+                    encounterDeaths = 0;
+                    continue;
+                }
+                if (rest.StartsWith("ENCOUNTER_END,")) {
+                    inEncounter = false;
+                    continue;
+                }
+
+                if (rest.StartsWith("UNIT_DIED,")) {
+                    if (inEncounter) {
+                        var f = SplitCsv(rest, 8);
+                        if (f.Count >= 6 && raiders.ContainsKey(f[5])) {
+                            var r = raiders[f[5]];
+                            r.BossDeaths++;
+                            encounterDeaths++;
+                            if (encounterDeaths == 1) r.FirstDeaths++;
+                            // Only flag No-Def deaths on the first 3 deaths of a pull (ignore post-wipe-call deaths!)
+                            if (encounterDeaths <= 3) {
+                                DateTime dt = ParseLogTime(tsStr);
+                                if (dt != DateTime.MinValue) {
+                                    if (r.LastDefensiveTime == DateTime.MinValue || (dt - r.LastDefensiveTime).TotalSeconds > 120) {
+                                        r.NoDefDeaths++;
+                                        r.NoDefDeathEncounters.Add(string.IsNullOrEmpty(currentEnc) ? "Boss" : currentEnc);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                if (rest.StartsWith("RANGE_DAMAGE,") || rest.StartsWith("RANGE_MISSED,")) {
+                    var f = SplitCsv(rest, 4);
+                    if (f.Count > 1 && raiders.ContainsKey(f[1])) {
+                        if (!rangeHits.ContainsKey(f[1])) rangeHits[f[1]] = 0;
+                        rangeHits[f[1]]++;
+                    }
+                    continue;
+                }
+
+                if (rest.StartsWith("SPELL_AURA_APPLIED,") || rest.StartsWith("SPELL_AURA_REFRESH,")) {
+                    var f = SplitCsv(rest, 12);
+                    if (f.Count >= 11 && raiders.ContainsKey(f[5])) {
+                        DateTime dt = ParseLogTime(tsStr);
+                        if (flaskCastIds.Contains(f[9]) || flaskBuffIds.Contains(f[9])) {
+                            if (dt != DateTime.MinValue) raiders[f[5]].LastFlaskSeenTime = dt;
+                        }
+                        if (jujuIds.Contains(f[9])) {
+                            string creditGuid = raiders.ContainsKey(f[1]) ? f[1] : f[5];
+                            var cr = raiders[creditGuid];
+                            if (!cr.SpellCounts.ContainsKey(f[9])) cr.SpellCounts[f[9]] = 0;
+                            cr.SpellCounts[f[9]]++;
+                            if (dt != DateTime.MinValue) raiders[f[5]].LastJujuCredited[f[9]] = dt;
+                        }
+                    }
+                    continue;
+                }
+
+                if (rest.StartsWith("SPELL_CAST_SUCCESS,")) {
+                    var f = SplitCsv(rest, 12);
+                    if (f.Count < 11 || !raiders.ContainsKey(f[1])) continue;
+                    string g = f[1], sid = f[9], sn = f[10];
+                    var r = raiders[g];
+                    if (!r.AllSpells.ContainsKey(sn)) r.AllSpells[sn] = 0;
+                    r.AllSpells[sn]++;
+
+                    if (defensiveNames.Contains(sn) || sn.Contains("Healthstone")) {
+                        DateTime dt = ParseLogTime(tsStr);
+                        if (dt != DateTime.MinValue) r.LastDefensiveTime = dt;
+                    }
+
+                    // Jujus are counted on SPELL_AURA_APPLIED/REFRESH (avoid double count)
+                    if (spellMap.ContainsKey(sid) && !jujuIds.Contains(sid)) {
+                        DateTime dt = ParseLogTime(tsStr);
+                        if (flaskCastIds.Contains(sid)) {
+                            castFlask.Add(g + "|" + sid);
+                            if (dt != DateTime.MinValue) r.LastFlaskSeenTime = dt;
+                        }
+                        if (sid == "22756" || sid == "16138" || sid == "9900" || sid == "16622" || sid == "9904" || sid == "28891") {
+                            if (dt != DateTime.MinValue) r.LastTempCredited["cast|" + sid] = dt;
+                        }
+                        if (!r.SpellCounts.ContainsKey(sid)) r.SpellCounts[sid] = 0;
+                        r.SpellCounts[sid]++;
+                    }
+                    continue;
+                }
+
+                if (rest.StartsWith("COMBATANT_INFO,")) {
+                    var f = SplitCsv(rest, 3);
+                    if (f.Count < 2 || !raiders.ContainsKey(f[1])) continue;
+                    string g = f[1];
+                    var r = raiders[g];
+                    DateTime pullTime = ParseLogTime(tsStr);
+
+                    var mb = bracketRegex.Matches(rest);
+                    if (mb.Count >= 3) {
+                        string gearStr = mb[1].Value;
+                        string buffStr = mb[2].Value;
+
+                        // Check Flask & Elixir buffs
+                        bool hasFlask = false;
+                        bool hasElixir = false;
+                        var bParts = buffStr.Trim('[', ']').Split(',');
+                        for (int i = 0; i + 1 < bParts.Length; i += 2) {
+                            string sid = bParts[i + 1].Trim();
+                            if (flaskBuffIds.Contains(sid)) {
+                                hasFlask = true;
+                                if (pullTime != DateTime.MinValue) r.LastFlaskSeenTime = pullTime;
+                                if (flaskCastIds.Contains(sid)) {
+                                    string fk = g + "|" + sid;
+                                    if (!castFlask.Contains(fk) && !preFlaskAdded.Contains(fk)) {
+                                        preFlaskAdded.Add(fk);
+                                        if (!r.SpellCounts.ContainsKey(sid)) r.SpellCounts[sid] = 0;
+                                        r.SpellCounts[sid]++;
+                                    }
+                                }
+                            }
+                            if (elixirBuffIds.Contains(sid)) hasElixir = true;
+                            // Credit pre-applied / out-of-range Jujus seen in COMBATANT_INFO (1 per 30 min)
+                            if (jujuIds.Contains(sid) && pullTime != DateTime.MinValue) {
+                                DateTime lastJ;
+                                if (!r.LastJujuCredited.TryGetValue(sid, out lastJ) || (pullTime - lastJ).TotalMinutes >= 28) {
+                                    r.LastJujuCredited[sid] = pullTime;
+                                    if (!r.SpellCounts.ContainsKey(sid)) r.SpellCounts[sid] = 0;
+                                    r.SpellCounts[sid]++;
+                                }
+                            }
+                        }
+                        // Also allow active Natural Flask aura within 2 hours (handles zone-in aura refresh)
+                        if (!hasFlask && pullTime != DateTime.MinValue && r.LastFlaskSeenTime != DateTime.MinValue && (pullTime - r.LastFlaskSeenTime).TotalMinutes <= 119) {
+                            hasFlask = true;
+                        }
+                        if (!hasFlask) {
+                            r.UnflaskedPulls++;
+                            r.UnflaskedEncounters.Add(string.IsNullOrEmpty(currentEnc) ? "Boss" : currentEnc);
+                        }
+                        if (!hasElixir) r.NoElixirPulls++;
+
+                        // Capture full pull gear snapshot (evaluated after Pass 2 so Main Spec vs Flex Spec can be separated cleanly!)
+                        var items = gearItemRegex.Matches(gearStr);
+                        var snap = new PullGearSnapshot { Encounter = string.IsNullOrEmpty(currentEnc) ? "Boss" : currentEnc };
+                        for (int s = 0; s < items.Count && s < slotNames.Length; s++) {
+                            int iid = int.Parse(items[s].Groups[1].Value);
+                            int ilvl = int.Parse(items[s].Groups[2].Value);
+                            string enchRaw = items[s].Groups[3].Value;
+                            int permEnch = 0, tempEnch = 0;
+                            if (!string.IsNullOrEmpty(enchRaw)) {
+                                var ep = enchRaw.Split(',');
+                                int.TryParse(ep[0], out permEnch);
+                                if (ep.Length >= 2) int.TryParse(ep[1], out tempEnch);
+                            }
+                            snap.ItemIds[s] = iid;
+                            snap.ItemLevels[s] = ilvl;
+                            snap.PermEnchs[s] = permEnch;
+                            snap.TempEnchs[s] = tempEnch;
+
+                            // Detect active Sharpening Stones / Weightstones on MainHand (15) & OffHand (16) via tempEnchantId (1 per weapon per 30 min)
+                            if ((s == 15 || s == 16) && tempEnch > 0 && iid > 0) {
+                                string stoneSpell;
+                                if (tempEnchToSpell.TryGetValue(tempEnch, out stoneSpell) && pullTime != DateTime.MinValue) {
+                                    string tKey = s + "|" + stoneSpell;
+                                    DateTime lastCastT, lastSlotT;
+                                    bool recentCast = r.LastTempCredited.TryGetValue("cast|" + stoneSpell, out lastCastT) && (pullTime - lastCastT).TotalMinutes < 28;
+                                    bool recentSlot = r.LastTempCredited.TryGetValue(tKey, out lastSlotT) && (pullTime - lastSlotT).TotalMinutes < 28;
+                                    if (!recentCast && !recentSlot) {
+                                        r.LastTempCredited[tKey] = pullTime;
+                                        if (!r.SpellCounts.ContainsKey(stoneSpell)) r.SpellCounts[stoneSpell] = 0;
+                                        r.SpellCounts[stoneSpell]++;
+                                    }
+                                }
+                            }
+                        }
+                        r.PullSnapshots.Add(snap);
+                    }
+                }
+            }
+        }
+
+        // Build final results
+        foreach (var r in raiders.Values) {
+            DetectClassRole(r);
+            if (r.ClassName == "Hunter" && ammoMode != "None") {
+                int autoShots = rangeHits.ContainsKey(r.Guid) ? rangeHits[r.Guid] : 0;
+                int abilShots = 0;
+                foreach (var kv in r.AllSpells) {
+                    if ((kv.Key.Contains("Shot") || kv.Key.Contains("Sting")) && kv.Key != "Auto Shot") abilShots += kv.Value;
+                }
+                r.HunterShots = autoShots + abilShots;
+            }
+
+            long tot = 0, flk = 0, elx = 0, pot = 0, msc = 0;
+            int totalPotCasts = 0;
+            var consumeDetails = new List<ConsumeDetail>();
+            foreach (var kv in r.SpellCounts) {
+                var def = spellMap[kv.Key];
+                long unit = unitPrices[kv.Key];
+                long c = kv.Value * unit;
+                tot += c;
+                if (def.Category == "Flask") flk += c;
+                else if (def.Category == "Elixir") elx += c;
+                else if (def.Category == "Potion") { pot += c; totalPotCasts += kv.Value; }
+                else msc += c;
+                consumeDetails.Add(new ConsumeDetail {
+                    Name = def.Name, Category = def.Category, Count = kv.Value,
+                    UnitCopper = unit, TotalCopper = c, TotalG = Math.Round(c / 10000.0, 2)
+                });
+            }
+            if (r.HunterShots > 0 && ammoPrice > 0) {
+                long ac = r.HunterShots * ammoPrice;
+                tot += ac; msc += ac;
+                consumeDetails.Add(new ConsumeDetail {
+                    Name = ammoLabel, Category = "Ammo", Count = r.HunterShots,
+                    UnitCopper = ammoPrice, TotalCopper = ac, TotalG = Math.Round(ac / 10000.0, 2)
+                });
+            }
+            consumeDetails.Sort((a, b) => b.TotalCopper.CompareTo(a.TotalCopper));
+            foreach (var cd in consumeDetails) cd.Pct = tot > 0 ? Math.Round(cd.TotalCopper * 100.0 / tot, 1) : 0;
+            var top3 = consumeDetails.Take(3).Select(x => x.Count + "x " + x.Name).ToArray();
+
+            string baseRole = r.Role.StartsWith("Healer") ? "Healers"
+                            : r.Role.StartsWith("Tank") ? "Tanks"
+                            : r.Role.StartsWith("Melee") ? "Melee DPS" : "Ranged DPS";
+
+            // Role-aware core enchant slots: Back (Cloak) only matters for Melee DPS, Hunters, and Tanks (P1 casters/healers have no SP/Heal cloak enchant)
+            bool backIsCore = (baseRole == "Tanks" || baseRole == "Melee DPS" || r.ClassName == "Hunter");
+            int[] roleCoreSlots = backIsCore ? new int[] { 4, 7, 8, 9, 14, 15 } : new int[] { 4, 7, 8, 9, 15 };
+
+            // Separate Main Spec pulls from Flex / Offspec pulls (>= 4 core gear slots changed from most-common set)
+            int[] setCheckSlots = { 0, 2, 4, 5, 6, 7, 8, 9, 14, 15 };
+            var mainSetIds = new Dictionary<int, int>();
+            foreach (int s in setCheckSlots) {
+                var freq = new Dictionary<int, int>();
+                foreach (var snap in r.PullSnapshots) {
+                    int id = snap.ItemIds[s];
+                    if (id <= 0) continue;
+                    if (!freq.ContainsKey(id)) freq[id] = 0;
+                    freq[id]++;
+                }
+                int bestId = 0, bestCnt = 0;
+                foreach (var kv in freq) if (kv.Value > bestCnt) { bestCnt = kv.Value; bestId = kv.Key; }
+                mainSetIds[s] = bestId;
+            }
+            var mainSnaps = new List<PullGearSnapshot>();
+            var flexSnaps = new List<PullGearSnapshot>();
+            foreach (var snap in r.PullSnapshots) {
+                int diff = 0;
+                foreach (int s in setCheckSlots) {
+                    if (mainSetIds[s] > 0 && snap.ItemIds[s] != mainSetIds[s]) diff++;
+                }
+                snap.IsFlex = (diff >= 4);
+                if (snap.IsFlex) flexSnaps.Add(snap); else mainSnaps.Add(snap);
+            }
+
+            // Evaluate Main Spec & Flex Spec independently!
+            HashSet<string> mainMissCore, mainMissHL, flexMissCore, flexMissHL;
+            Dictionary<string, HashSet<string>> mainBadEvents, flexBadEvents;
+            int mainBadPulls, flexBadPulls;
+            var gearDetails = EvaluateSpecGear(mainSnaps, slotNames, roleCoreSlots, headLegSlots, requiredSlots, backIsCore, out mainMissCore, out mainMissHL, out mainBadEvents, out mainBadPulls);
+            var flexGearDetails = EvaluateSpecGear(flexSnaps, slotNames, new int[] { 4, 7, 8, 9, 15 }, headLegSlots, requiredSlots, false, out flexMissCore, out flexMissHL, out flexBadEvents, out flexBadPulls);
+
+            // Build Main Spec Hygiene summary
+            var enchList = new List<string>();
+            foreach (var s in mainMissCore) enchList.Add(s);
+            foreach (var s in mainMissHL) enchList.Add(s + "*");
+            string missEnchStr = enchList.Count > 0 ? string.Join(", ", enchList) : "None";
+
+            var badParts = new List<string>();
+            foreach (var kv in mainBadEvents) badParts.Add(kv.Key + " (" + string.Join("/", kv.Value.Take(2)) + ")");
+            string badGearStr = badParts.Count > 0 ? string.Join("; ", badParts) : "None";
+
+            // Build Flex / Offspec summary (reported separately, never tanks Main Spec grade!)
+            string flexEncStr = "";
+            string flexGrade = "—";
+            string flexSummary = "—";
+            if (flexSnaps.Count > 0) {
+                var encList = flexSnaps.Select(x => x.Encounter).Distinct().Take(2).ToList();
+                flexEncStr = string.Join("/", encList);
+                var fParts = new List<string>();
+                fParts.Add(flexSnaps.Count + "p (" + flexEncStr + ")");
+                var fEnch = new List<string>();
+                foreach (var s in flexMissCore) fEnch.Add(s);
+                foreach (var s in flexMissHL) fEnch.Add(s + "*");
+                if (fEnch.Count > 0) fParts.Add("Unench: " + string.Join(", ", fEnch));
+                var fBad = new List<string>();
+                foreach (var kv in flexBadEvents) fBad.Add(kv.Key);
+                if (fBad.Count > 0) fParts.Add("Flag: " + string.Join("; ", fBad));
+                int fScore = (flexMissCore.Count * 2) + flexMissHL.Count + (flexBadPulls > 0 ? 4 : 0);
+                flexGrade = fScore == 0 ? "A+ Clean" : fScore <= 4 ? "B Minor" : "C Offspec";
+                if (fEnch.Count == 0 && fBad.Count == 0) fParts.Add("Clean!");
+                flexSummary = string.Join(" | ", fParts);
+            }
+
+            // Weighted Main Spec Issue Score: core missing enchant = 2, head/leg = 1, bad gear pull = 2, unflasked pull = 2, no-def death = 1, 0 potions all night = 3
+            int score = (mainMissCore.Count * 2)
+                      + mainMissHL.Count
+                      + (mainBadPulls > 0 ? 3 + Math.Min(mainBadPulls, 5) : 0)
+                      + (r.UnflaskedPulls * 2)
+                      + r.NoDefDeaths
+                      + (totalPotCasts == 0 && r.Pulls >= 5 ? 3 : 0);
+
+            string grade = score == 0 ? "A+ Clean" : score <= 3 ? "A Good" : score <= 7 ? "B Minor" : score <= 14 ? "C Review" : "D Needs Fix";
+
+            double totG = Math.Round(tot / 10000.0, 1);
+            summary.Rows.Add(new RaiderResult {
+                Name = r.Name, ClassName = r.ClassName, Role = r.Role, BaseRole = baseRole,
+                Pulls = r.Pulls, MainPulls = mainSnaps.Count, TotalG = totG,
+                PerPullG = r.Pulls > 0 ? Math.Round(totG / r.Pulls, 1) : 0,
+                FlaskG = Math.Round(flk / 10000.0, 1), ElixirG = Math.Round(elx / 10000.0, 1),
+                PotionG = Math.Round(pot / 10000.0, 1), MiscG = Math.Round(msc / 10000.0, 1),
+                TopItems = string.Join(", ", top3),
+                IssueScore = score, Grade = grade,
+                MissingEnchCount = mainMissCore.Count + mainMissHL.Count,
+                MissingEnchants = missEnchStr,
+                BadGearPulls = mainBadPulls, BadGearNotes = badGearStr,
+                UnflaskedPulls = r.UnflaskedPulls, NoElixirPulls = r.NoElixirPulls,
+                TotalPotionsUsed = totalPotCasts,
+                BossDeaths = r.BossDeaths, FirstDeaths = r.FirstDeaths, NoDefDeaths = r.NoDefDeaths,
+                FlexPulls = flexSnaps.Count, FlexEncounters = flexEncStr, FlexGrade = flexGrade, FlexSummary = flexSummary,
+                Consumes = consumeDetails, GearSlots = gearDetails, FlexGearSlots = flexGearDetails,
+                UnflaskedEncounters = r.UnflaskedEncounters, NoDefDeathEncounters = r.NoDefDeathEncounters
+            });
+
+            if (mainMissCore.Count > 0) summary.TotalMissingEnchRaiders++;
+            summary.TotalBadGearPulls += mainBadPulls;
+            summary.TotalUnflaskedPulls += r.UnflaskedPulls;
+            summary.TotalNoDefDeaths += r.NoDefDeaths;
+        }
+
+        summary.Rows.Sort((a, b) => b.TotalG.CompareTo(a.TotalG));
+        for (int i = 0; i < summary.Rows.Count; i++) summary.Rows[i].Rank = i + 1;
+        summary.GuildTotalG = Math.Round(summary.Rows.Sum(x => x.TotalG), 1);
+        return summary;
+    }
+
+    private static List<GearSlotDetail> EvaluateSpecGear(
+        List<PullGearSnapshot> snaps, string[] slotNames, int[] coreSlots, int[] headLegSlots, int[] requiredSlots, bool backIsCore,
+        out HashSet<string> missCore, out HashSet<string> missHL, out Dictionary<string, HashSet<string>> badEvents, out int badPullCount)
+    {
+        missCore = new HashSet<string>();
+        missHL = new HashSet<string>();
+        badEvents = new Dictionary<string, HashSet<string>>();
+        badPullCount = 0;
+        var result = new List<GearSlotDetail>();
+        if (snaps.Count == 0) return result;
+
+        var slotObs = new Dictionary<int, Dictionary<string, int>>();
+        var slotBadNotes = new Dictionary<int, HashSet<string>>();
+
+        foreach (var snap in snaps) {
+            bool badThisPull = false;
+            for (int s = 0; s < slotNames.Length; s++) {
+                int iid = snap.ItemIds[s];
+                int ilvl = snap.ItemLevels[s];
+                int perm = snap.PermEnchs[s];
+                int temp = snap.TempEnchs[s];
+
+                if (!slotObs.ContainsKey(s)) slotObs[s] = new Dictionary<string, int>();
+                string obsKey = iid + "|" + ilvl + "|" + perm + "|" + temp;
+                if (!slotObs[s].ContainsKey(obsKey)) slotObs[s][obsKey] = 0;
+                slotObs[s][obsKey]++;
+
+                if (iid == 0 && Array.IndexOf(requiredSlots, s) >= 0) {
+                    string tag = "EMPTY " + slotNames[s];
+                    if (!badEvents.ContainsKey(tag)) badEvents[tag] = new HashSet<string>();
+                    badEvents[tag].Add(snap.Encounter);
+                    if (!slotBadNotes.ContainsKey(s)) slotBadNotes[s] = new HashSet<string>();
+                    slotBadNotes[s].Add("EMPTY on " + snap.Encounter);
+                    badThisPull = true;
+                    continue;
+                }
+                if (iid == 0) continue;
+
+                string badLabel;
+                if (KnownBadItems.TryGetValue(iid, out badLabel)) {
+                    if (!badEvents.ContainsKey(badLabel)) badEvents[badLabel] = new HashSet<string>();
+                    badEvents[badLabel].Add(snap.Encounter);
+                    if (!slotBadNotes.ContainsKey(s)) slotBadNotes[s] = new HashSet<string>();
+                    slotBadNotes[s].Add(badLabel + " on " + snap.Encounter);
+                    badThisPull = true;
+                } else if (ilvl > 0 && ilvl < 48 && s != 3 && s != 18 && s != 17 && !LowIlvlWhitelist.Contains(iid)) {
+                    string itemNm = LocalGameData.GetItemName(iid);
+                    string lbl = itemNm + " [Low iLvl " + ilvl + " < 48]";
+                    if (!badEvents.ContainsKey(lbl)) badEvents[lbl] = new HashSet<string>();
+                    badEvents[lbl].Add(snap.Encounter);
+                    if (!slotBadNotes.ContainsKey(s)) slotBadNotes[s] = new HashSet<string>();
+                    slotBadNotes[s].Add(itemNm + " (iLvl " + ilvl + " < 48 raid min) on " + snap.Encounter);
+                    badThisPull = true;
+                }
+
+                if (perm == 0) {
+                    if (Array.IndexOf(coreSlots, s) >= 0) missCore.Add(slotNames[s]);
+                    else if (Array.IndexOf(headLegSlots, s) >= 0) missHL.Add(slotNames[s]);
+                }
+            }
+            if (badThisPull) badPullCount++;
+        }
+
+        int[] displaySlots = { 0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17 };
+        foreach (int s in displaySlots) {
+            Dictionary<string, int> obs;
+            if (!slotObs.TryGetValue(s, out obs) || obs.Count == 0) continue;
+            var ordered = obs.OrderByDescending(x => x.Value).ToList();
+            var primary = ordered[0].Key.Split('|');
+            int iid = int.Parse(primary[0]);
+            int ilvl = int.Parse(primary[1]);
+            int perm = int.Parse(primary[2]);
+            int temp = int.Parse(primary[3]);
+            if (temp == 0 && (s == 15 || s == 16)) {
+                foreach (var kv in ordered) {
+                    var pp = kv.Key.Split('|');
+                    int t2 = int.Parse(pp[3]);
+                    if (t2 > 0) { temp = t2; break; }
+                }
+            }
+
+            bool isCore = Array.IndexOf(coreSlots, s) >= 0;
+            bool isHL = Array.IndexOf(headLegSlots, s) >= 0;
+            bool primaryMissingCore = isCore && iid > 0 && perm == 0;
+            bool primaryMissingHL = isHL && iid > 0 && perm == 0;
+            bool hasBad = slotBadNotes.ContainsKey(s) && slotBadNotes[s].Count > 0;
+
+            var altItems = new List<string>();
+            var unenchSwaps = new List<string>();
+            var seenAltIds = new HashSet<int>();
+            for (int k = 1; k < ordered.Count; k++) {
+                var ap = ordered[k].Key.Split('|');
+                int aid = int.Parse(ap[0]);
+                int ailvl = int.Parse(ap[1]);
+                if (aid > 0 && aid != iid && seenAltIds.Add(aid)) {
+                    string anm = LocalGameData.GetItemName(aid);
+                    int altPulls = 0;
+                    bool altEverUnench = false;
+                    foreach (var o2 in ordered) {
+                        var p2 = o2.Key.Split('|');
+                        if (int.Parse(p2[0]) == aid) {
+                            altPulls += o2.Value;
+                            if (int.Parse(p2[2]) == 0) altEverUnench = true;
+                        }
+                    }
+                    if ((isCore || isHL) && altEverUnench) unenchSwaps.Add(anm + " (" + altPulls + "p)");
+                    else altItems.Add(anm + " [i" + ailvl + "] (" + altPulls + "p)");
+                }
+            }
+
+            bool swapMissingOnly = !primaryMissingCore && !primaryMissingHL && unenchSwaps.Count > 0;
+
+            string status = "OK";
+            if (hasBad) status = "FLAGGED";
+            else if (iid == 0) status = (s == 16 || s == 17) ? "None" : "EMPTY!";
+            else if (primaryMissingCore) status = "MISSING CORE ENCHANT";
+            else if (primaryMissingHL) status = "MISSING ARCANUM";
+            else if (swapMissingOnly) status = "Swap unenchanted";
+            else if (s == 14 && perm == 0 && !backIsCore) status = "Optional (+5 Res only)";
+            else if (s == 1 && perm == 0) status = "No Neck Ench";
+            else if (perm == 0 && !isCore && !isHL) status = "—";
+
+            var notesList = new List<string>();
+            if (hasBad) notesList.Add(string.Join("; ", slotBadNotes[s].Take(3)));
+            if (unenchSwaps.Count > 0) notesList.Add("Unenchanted swap: " + string.Join(", ", unenchSwaps.Take(2)));
+            if (altItems.Count > 0) notesList.Add("Swapped: " + string.Join(", ", altItems.Take(2)));
+
+            string permTxt = perm > 0 ? LocalGameData.GetPermEnchantName(perm, s)
+                           : (iid == 0 ? "—" : (isCore || isHL ? "MISSING!" : "None"));
+            string tempTxt = temp > 0 ? LocalGameData.GetTempEnchantName(temp) : "";
+
+            result.Add(new GearSlotDetail {
+                SlotIndex = s, SlotName = slotNames[s], ItemId = iid,
+                ItemName = LocalGameData.GetItemName(iid), ItemLevel = ilvl,
+                PermEnchantId = perm, PermEnchantName = permTxt,
+                TempEnchantId = temp, TempEnchantName = tempTxt,
+                Status = status, Notes = string.Join(" | ", notesList),
+                PullsSeen = ordered[0].Value,
+                IsMissingCore = primaryMissingCore, IsMissingHeadLeg = primaryMissingHL || swapMissingOnly, IsBad = hasBad
+            });
+        }
+        return result;
+    }
+
+    private static int Cnt(InternalRaider r, params string[] names) {
+        int s = 0; foreach (var n in names) if (r.AllSpells.ContainsKey(n)) s += r.AllSpells[n]; return s;
+    }
+
+    private static void DetectClassRole(InternalRaider r) {
+        if (Cnt(r,"Auto Shot","Arcane Shot","Aimed Shot","Serpent Sting","Multi-Shot") >= 15) { r.ClassName="Hunter"; r.Role="Ranged DPS"; return; }
+        if (Cnt(r,"Hemorrhage","Sinister Strike","Backstab","Eviscerate","Rupture","Garrote","Shank") >= 15) { r.ClassName="Rogue"; r.Role="Melee DPS"; return; }
+        if (Cnt(r,"Heroic Strike","Bloodthirst","Whirlwind","Mortal Strike","Shield Slam","Sunder Armor","Revenge") >= 15) {
+            r.ClassName="Warrior";
+            r.Role = Cnt(r,"Shield Block","Shield Slam","Revenge","Taunt","Defensive Stance") >= 15 ? "Tank" : "Melee DPS";
+            return;
+        }
+        if (Cnt(r,"Corruption","Shadow Bolt","Life Tap","Wrack","Bane of Agony","Immolate","Drain Life") >= 15) {
+            r.ClassName="Warlock";
+            int ot = Cnt(r,"Searing Pain") + (r.SpellCounts.ContainsKey("17626") ? 50 : 0);
+            r.Role = ot >= 40 ? "Ranged DPS (Off-Tank)" : "Ranged DPS";
+            return;
+        }
+        if (Cnt(r,"Arcane Missiles","Fireball","Frostbolt","Arcane Blast","Scorch","Fire Blast") >= 15) { r.ClassName="Mage"; r.Role="Ranged DPS"; return; }
+        if (Cnt(r,"Judgement","Holy Strike","Consecration","Flash of Light","Holy Light","Seal of Command","Seal of Fury") >= 15) {
+            r.ClassName="Paladin";
+            if (Cnt(r,"Flash of Light","Holy Light","Holy Shock") >= 40) r.Role="Healer";
+            else if (Cnt(r,"Holy Shield","Seal of Fury","Righteous Fury") >= 15) r.Role="Tank";
+            else r.Role="Melee DPS";
+            return;
+        }
+        if (Cnt(r,"Lightning Bolt","Chain Heal","Stormstrike","Lesser Healing Wave","Riptide","Flame Shock") >= 15) {
+            r.ClassName="Shaman";
+            if (Cnt(r,"Chain Heal","Lesser Healing Wave","Healing Wave","Riptide") >= 40) r.Role="Healer";
+            else if (Cnt(r,"Stormstrike","Maelstrom Ready!") >= 20) r.Role="Melee DPS (Enh)";
+            else r.Role="Ranged DPS (Ele)";
+            return;
+        }
+        if (Cnt(r,"Mind Flay","Shadow Word: Pain","Renew","Flash Heal","Greater Heal","Prayer of Mending","Mind Blast") >= 15) {
+            r.ClassName="Priest";
+            r.Role = Cnt(r,"Mind Flay","Mind Blast","Shadow Word: Pain","Shadow Word: Death","Shadowform") > Cnt(r,"Renew","Flash Heal","Greater Heal","Prayer of Mending","Prayer of Healing") ? "Ranged DPS (Shadow)" : "Healer";
+            return;
+        }
+        if (Cnt(r,"Rejuvenation","Regrowth","Starfire","Wrath","Maul","Swipe","Lacerate","Shred","Moonfire") >= 15) {
+            r.ClassName="Druid";
+            int bear = Cnt(r,"Maul","Swipe","Lacerate","Growl");
+            int cat = Cnt(r,"Shred","Ferocious Bite","Rip","Rake");
+            int boom = Cnt(r,"Starfire","Wrath","Moonfire","Insect Swarm");
+            int heal = Cnt(r,"Rejuvenation","Regrowth","Healing Touch","Swiftmend","Wild Growth");
+            if (bear >= 40) r.Role="Tank";
+            else if (cat >= 40) r.Role="Melee DPS (Feral)";
+            else if (heal > boom * 3) r.Role="Healer";
+            else if (boom >= 40 && heal >= 40) r.Role="Ranged DPS (Flex Heal)";
+            else if (boom > heal) r.Role="Ranged DPS (Balance)";
+            else r.Role="Healer";
+            return;
+        }
+        r.ClassName="Unknown"; r.Role="Unknown";
+    }
+
+    private static string StripRealm(string n) {
+        int i = n.IndexOf("-PvP"); if (i > 0) return n.Substring(0, i);
+        i = n.IndexOf("-PvE"); if (i > 0) return n.Substring(0, i);
+        return n;
+    }
+
+    private static List<string> SplitCsv(string s, int maxFields) {
+        var res = new List<string>(maxFields);
+        int i = 0;
+        while (i < s.Length && res.Count < maxFields) {
+            if (s[i] == '"') { i++; int st = i; while (i < s.Length && s[i] != '"') i++; res.Add(s.Substring(st, i - st)); if (i < s.Length) i++; if (i < s.Length && s[i] == ',') i++; }
+            else { int st = i; while (i < s.Length && s[i] != ',') i++; res.Add(s.Substring(st, i - st)); if (i < s.Length && s[i] == ',') i++; }
+        }
+        return res;
+    }
+}
+
+public static class ReviewCardRenderer {
+    private static readonly Color BgCanvas    = Color.FromArgb(18, 20, 27);
+    private static readonly Color CardBg      = Color.FromArgb(28, 31, 41);
+    private static readonly Color CardAltRow  = Color.FromArgb(34, 38, 50);
+    private static readonly Color CardBorder  = Color.FromArgb(52, 58, 76);
+    private static readonly Color TextPrimary = Color.FromArgb(240, 243, 250);
+    private static readonly Color TextSub     = Color.FromArgb(156, 165, 184);
+    private static readonly Color Gold        = Color.FromArgb(245, 200, 82);
+    private static readonly Color GreenOk     = Color.FromArgb(105, 218, 145);
+    private static readonly Color CyanAccent  = Color.FromArgb(105, 204, 240);
+    private static readonly Color PurpleFlask = Color.FromArgb(186, 142, 255);
+    private static readonly Color OrangeWarn  = Color.FromArgb(245, 175, 76);
+    private static readonly Color RedBad      = Color.FromArgb(245, 102, 102);
+    private static readonly Color FlexBlueBg  = Color.FromArgb(26, 36, 54);
+    private static readonly Color FlexBorder  = Color.FromArgb(72, 118, 180);
+
+    private static readonly Dictionary<string, Color> ClassColors = new Dictionary<string, Color> {
+        {"Druid",   Color.FromArgb(255, 125, 10)},
+        {"Hunter",  Color.FromArgb(171, 212, 115)},
+        {"Mage",    Color.FromArgb(105, 204, 240)},
+        {"Paladin", Color.FromArgb(245, 140, 186)},
+        {"Priest",  Color.FromArgb(245, 245, 245)},
+        {"Rogue",   Color.FromArgb(255, 245, 105)},
+        {"Shaman",  Color.FromArgb(64, 156, 255)},
+        {"Warlock", Color.FromArgb(164, 146, 232)},
+        {"Warrior", Color.FromArgb(215, 175, 130)}
+    };
+
+    private static GraphicsPath RoundedRect(Rectangle r, int radius) {
+        int d = radius * 2;
+        var p = new GraphicsPath();
+        p.AddArc(r.X, r.Y, d, d, 180, 90);
+        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
+
+    private static void FillRoundRect(Graphics g, Rectangle r, int radius, Color fill, Color border) {
+        using (var path = RoundedRect(r, radius))
+        using (var br = new SolidBrush(fill))
+        using (var pen = new Pen(border, 1f)) {
+            g.FillPath(br, path);
+            g.DrawPath(pen, path);
+        }
+    }
+
+    private static string Trunc(Graphics g, string s, Font f, float maxW) {
+        if (string.IsNullOrEmpty(s)) return "";
+        if (g.MeasureString(s, f).Width <= maxW) return s;
+        string ell = "...";
+        int lo = 0, hi = s.Length;
+        while (lo < hi) {
+            int mid = (lo + hi + 1) / 2;
+            if (g.MeasureString(s.Substring(0, mid) + ell, f).Width <= maxW) lo = mid;
+            else hi = mid - 1;
+        }
+        return s.Substring(0, Math.Max(0, lo)) + ell;
+    }
+
+    public static Bitmap Render(RaiderResult r, string zoneLabel, string pricingLabel, bool anon, bool showFlexGear) {
+        int W = 1040;
+        int pad = 22;
+        int headerH = 88;
+        int kpiH = 74;
+        int rowH = 26;
+        int colHdrH = 34;
+
+        var activeGear = (showFlexGear && r.FlexPulls > 0) ? r.FlexGearSlots : r.GearSlots;
+        var visibleGear = activeGear.Where(x => !(x.ItemId == 0 && x.SlotIndex >= 16)).ToList();
+        int consumeRows = Math.Max(1, r.Consumes.Count);
+        int gearRows = Math.Max(1, visibleGear.Count);
+
+        int leftBodyH = colHdrH + 34 + (consumeRows * rowH) + 14; // includes category split bar
+        int rightBodyH = colHdrH + (gearRows * rowH) + 14;
+        int bodyH = Math.Max(leftBodyH, rightBodyH);
+        int flexBoxH = (r.FlexPulls > 0) ? 72 : 0;
+        int footerH = 34;
+
+        int H = 6 + pad + headerH + 14 + kpiH + 16 + bodyH + (flexBoxH > 0 ? 14 + flexBoxH : 0) + 12 + footerH;
+        var bmp = new Bitmap(W, H, PixelFormat.Format32bppArgb);
+
+        using (var g = Graphics.FromImage(bmp)) {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            g.Clear(BgCanvas);
+
+            Color clsColor;
+            if (!ClassColors.TryGetValue(r.ClassName, out clsColor)) clsColor = Gold;
+
+            // Top class accent bar
+            using (var brTop = new SolidBrush(clsColor)) g.FillRectangle(brTop, 0, 0, W, 6);
+
+            using (var fTitle   = new Font("Segoe UI", 21f, FontStyle.Bold))
+            using (var fSub     = new Font("Segoe UI", 10.5f, FontStyle.Regular))
+            using (var fGrade   = new Font("Segoe UI", 14f, FontStyle.Bold))
+            using (var fKpiLbl  = new Font("Segoe UI", 8.5f, FontStyle.Bold))
+            using (var fKpiVal  = new Font("Segoe UI", 16f, FontStyle.Bold))
+            using (var fKpiSub  = new Font("Segoe UI", 9f, FontStyle.Regular))
+            using (var fSecHdr  = new Font("Segoe UI", 10f, FontStyle.Bold))
+            using (var fRow     = new Font("Segoe UI", 9.5f, FontStyle.Regular))
+            using (var fRowBold = new Font("Segoe UI", 9.5f, FontStyle.Bold))
+            using (var fSmall   = new Font("Segoe UI", 8.5f, FontStyle.Regular))
+            using (var fSmallB  = new Font("Segoe UI", 8.5f, FontStyle.Bold))
+            using (var brText   = new SolidBrush(TextPrimary))
+            using (var brSub    = new SolidBrush(TextSub))
+            using (var brGold   = new SolidBrush(Gold))
+            using (var brCls    = new SolidBrush(clsColor))
+            using (var sfRight  = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center })
+            using (var sfCenter = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+            using (var sfLeft   = new StringFormat { Alignment = StringAlignment.Near, LineAlignment = StringAlignment.Center }) {
+
+                int y = 6 + pad;
+
+                // 1. Header Card
+                var hdrRect = new Rectangle(pad, y, W - pad * 2, headerH);
+                FillRoundRect(g, hdrRect, 10, CardBg, CardBorder);
+
+                string displayTitle = anon ? (r.ClassName + " — " + r.Role) : r.Name;
+                g.DrawString(displayTitle, fTitle, brCls, hdrRect.X + 18, hdrRect.Y + 11);
+
+                string subLine = anon
+                    ? string.Format("{0}  •  {1} Pulls ({2} Main{3})  •  Pricing: {4}", zoneLabel, r.Pulls, r.MainPulls, r.FlexPulls > 0 ? " + " + r.FlexPulls + " Flex" : "", pricingLabel)
+                    : string.Format("{0} ({1})  •  {2}  •  {3} Pulls ({4} Main{5})", r.ClassName, r.Role, zoneLabel, r.Pulls, r.MainPulls, r.FlexPulls > 0 ? " + " + r.FlexPulls + " Flex" : "");
+                g.DrawString(subLine, fSub, brSub, hdrRect.X + 20, hdrRect.Y + 52);
+
+                // Grade Pill Badge (Right side)
+                Color gradeCol = r.Grade.StartsWith("A") ? GreenOk : r.Grade.StartsWith("B") ? Gold : r.Grade.StartsWith("C") ? OrangeWarn : RedBad;
+                Color gradeFill = Color.FromArgb(42, gradeCol.R, gradeCol.G, gradeCol.B);
+                var badgeRect = new Rectangle(hdrRect.Right - 196, hdrRect.Y + 18, 178, 52);
+                FillRoundRect(g, badgeRect, 8, gradeFill, gradeCol);
+                using (var brGrade = new SolidBrush(gradeCol)) {
+                    g.DrawString(r.Grade.ToUpper(), fGrade, brGrade, new RectangleF(badgeRect.X, badgeRect.Y + 2, badgeRect.Width, 30), sfCenter);
+                    g.DrawString("MAIN SPEC GRADE", fSmallB, brSub, new RectangleF(badgeRect.X, badgeRect.Y + 31, badgeRect.Width, 16), sfCenter);
+                }
+
+                y += headerH + 14;
+
+                // 2. 4 KPI Cards Row
+                int gap = 12;
+                int kpiW = (W - pad * 2 - gap * 3) / 4;
+                DrawKpi(g, new Rectangle(pad, y, kpiW, kpiH), "TOTAL CONSUME SPEND",
+                    string.Format("{0:0.0}g", r.TotalG), string.Format("{0:0.0}g per pull  •  Rank #{1}", r.PerPullG, r.Rank), Gold, fKpiLbl, fKpiVal, fKpiSub);
+
+                Color flkCol = r.UnflaskedPulls == 0 ? GreenOk : RedBad;
+                string flkVal = r.UnflaskedPulls == 0 ? "100% Flasked" : (r.UnflaskedPulls + "/" + r.Pulls + " No-Flask");
+                string flkSub = string.Format("No-Elixir: {0}/{1} pulls", r.NoElixirPulls, r.Pulls);
+                DrawKpi(g, new Rectangle(pad + (kpiW + gap), y, kpiW, kpiH), "FLASK & ELIXIR UPTIME", flkVal, flkSub, flkCol, fKpiLbl, fKpiVal, fKpiSub);
+
+                Color potCol = r.TotalPotionsUsed == 0 ? OrangeWarn : CyanAccent;
+                DrawKpi(g, new Rectangle(pad + (kpiW + gap) * 2, y, kpiW, kpiH), "COMBAT & MANA POTIONS",
+                    r.TotalPotionsUsed + " used", string.Format("{0:0.0}g spent on pots", r.PotionG), potCol, fKpiLbl, fKpiVal, fKpiSub);
+
+                Color dthCol = r.NoDefDeaths == 0 ? GreenOk : r.NoDefDeaths <= 2 ? Gold : OrangeWarn;
+                DrawKpi(g, new Rectangle(pad + (kpiW + gap) * 3, y, kpiW, kpiH), "BOSS DEATHS",
+                    r.BossDeaths + " total", string.Format("{0} first death  •  {1} early no-def", r.FirstDeaths, r.NoDefDeaths), dthCol, fKpiLbl, fKpiVal, fKpiSub);
+
+                y += kpiH + 16;
+
+                // 3. Two-Column Body (Left = Consumes, Right = Gear & Enchants)
+                int leftW = 418;
+                int rightW = W - pad * 2 - leftW - 14;
+                var leftCard = new Rectangle(pad, y, leftW, bodyH);
+                var rightCard = new Rectangle(pad + leftW + 14, y, rightW, bodyH);
+                FillRoundRect(g, leftCard, 10, CardBg, CardBorder);
+                FillRoundRect(g, rightCard, 10, CardBg, CardBorder);
+
+                // --- LEFT: Consumes Used ---
+                using (var brSecBg = new SolidBrush(Color.FromArgb(35, 39, 52))) {
+                    g.FillRectangle(brSecBg, leftCard.X + 1, leftCard.Y + 1, leftCard.Width - 2, colHdrH);
+                    g.FillRectangle(brSecBg, rightCard.X + 1, rightCard.Y + 1, rightCard.Width - 2, colHdrH);
+                }
+                g.DrawString("CONSUMES USED (" + r.Consumes.Count + " TYPES)", fSecHdr, brGold, new RectangleF(leftCard.X + 14, leftCard.Y, leftCard.Width - 28, colHdrH), sfLeft);
+
+                // Mini stacked spend bar (Flask / Elixir / Potion / Misc)
+                int barY = leftCard.Y + colHdrH + 8;
+                int barX = leftCard.X + 14;
+                int barW = leftCard.Width - 28;
+                int barH = 8;
+                using (var brBgBar = new SolidBrush(Color.FromArgb(20, 22, 30))) g.FillRectangle(brBgBar, barX, barY, barW, barH);
+                double sumCat = r.FlaskG + r.ElixirG + r.PotionG + r.MiscG;
+                if (sumCat > 0) {
+                    int w1 = (int)Math.Round(barW * r.FlaskG / sumCat);
+                    int w2 = (int)Math.Round(barW * r.ElixirG / sumCat);
+                    int w3 = (int)Math.Round(barW * r.PotionG / sumCat);
+                    int w4 = Math.Max(0, barW - w1 - w2 - w3);
+                    int cx = barX;
+                    using (var b1 = new SolidBrush(PurpleFlask)) { g.FillRectangle(b1, cx, barY, w1, barH); cx += w1; }
+                    using (var b2 = new SolidBrush(GreenOk))     { g.FillRectangle(b2, cx, barY, w2, barH); cx += w2; }
+                    using (var b3 = new SolidBrush(CyanAccent))  { g.FillRectangle(b3, cx, barY, w3, barH); cx += w3; }
+                    using (var b4 = new SolidBrush(Gold))        { g.FillRectangle(b4, cx, barY, w4, barH); }
+                }
+                string legTxt = string.Format("Flask {0:0}g  •  Elixir {1:0}g  •  Pot {2:0}g  •  Misc {3:0}g", r.FlaskG, r.ElixirG, r.PotionG, r.MiscG);
+                g.DrawString(legTxt, fSmall, brSub, barX, barY + 11);
+
+                int cy = leftCard.Y + colHdrH + 34;
+                for (int i = 0; i < r.Consumes.Count; i++) {
+                    var cd = r.Consumes[i];
+                    if (i % 2 == 1) {
+                        using (var brAlt = new SolidBrush(CardAltRow)) g.FillRectangle(brAlt, leftCard.X + 2, cy, leftCard.Width - 4, rowH);
+                    }
+                    Color catCol = cd.Category == "Flask" ? PurpleFlask : cd.Category == "Elixir" ? GreenOk : cd.Category == "Potion" ? CyanAccent : Gold;
+                    using (var brDot = new SolidBrush(catCol)) g.FillEllipse(brDot, leftCard.X + 12, cy + 9, 7, 7);
+
+                    string qtyStr = cd.Count + "x";
+                    g.DrawString(qtyStr, fRowBold, brText, new RectangleF(leftCard.X + 22, cy, 44, rowH), sfRight);
+                    string nm = Trunc(g, cd.Name, fRow, leftCard.Width - 154);
+                    g.DrawString(nm, fRow, brText, new RectangleF(leftCard.X + 74, cy, leftCard.Width - 148, rowH), sfLeft);
+                    g.DrawString(string.Format("{0:0.0}g", cd.TotalG), fRowBold, brGold, new RectangleF(leftCard.Right - 76, cy, 64, rowH), sfRight);
+                    cy += rowH;
+                }
+                if (r.Consumes.Count == 0) {
+                    g.DrawString("No tracked consumes logged.", fRow, brSub, leftCard.X + 14, cy + 4);
+                }
+
+                // --- RIGHT: Gear & Enchants ---
+                string gearHdr = (showFlexGear && r.FlexPulls > 0)
+                    ? string.Format("FLEX / OFFSPEC GEAR & ENCHANTS ({0}p: {1})", r.FlexPulls, r.FlexEncounters)
+                    : string.Format("MAIN SPEC GEAR & ENCHANTS ({0} PULLS)", r.MainPulls);
+                g.DrawString(gearHdr, fSecHdr, brGold, new RectangleF(rightCard.X + 14, rightCard.Y, rightCard.Width - 28, colHdrH), sfLeft);
+
+                int gy = rightCard.Y + colHdrH + 4;
+                for (int i = 0; i < visibleGear.Count; i++) {
+                    var gs = visibleGear[i];
+                    if (i % 2 == 1) {
+                        using (var brAlt = new SolidBrush(CardAltRow)) g.FillRectangle(brAlt, rightCard.X + 2, gy, rightCard.Width - 4, rowH);
+                    }
+                    // Highlight flagged/missing rows subtly
+                    if (gs.IsBad) {
+                        using (var brTint = new SolidBrush(Color.FromArgb(40, 245, 90, 90))) g.FillRectangle(brTint, rightCard.X + 2, gy, rightCard.Width - 4, rowH);
+                    } else if (gs.IsMissingCore) {
+                        using (var brTint = new SolidBrush(Color.FromArgb(30, 245, 165, 65))) g.FillRectangle(brTint, rightCard.X + 2, gy, rightCard.Width - 4, rowH);
+                    }
+
+                    g.DrawString(gs.SlotName, fSmallB, brSub, new RectangleF(rightCard.X + 12, gy, 66, rowH), sfLeft);
+                    string itemTxt = Trunc(g, gs.ItemName, fRow, 210);
+                    g.DrawString(itemTxt, fRow, brText, new RectangleF(rightCard.X + 80, gy, 214, rowH), sfLeft);
+
+                    // Enchant / Status column on the right
+                    string rightTxt;
+                    Color rightCol = TextSub;
+                    Font rightFont = fRow;
+
+                    if (gs.IsBad) {
+                        rightTxt = "FLAG: " + gs.Notes;
+                        rightCol = RedBad;
+                        rightFont = fRowBold;
+                    } else if (gs.IsMissingCore) {
+                        rightTxt = "MISSING ENCHANT";
+                        rightCol = OrangeWarn;
+                        rightFont = fRowBold;
+                    } else if (gs.IsMissingHeadLeg) {
+                        rightTxt = gs.Status == "MISSING ARCANUM" ? "MISSING ARCANUM" : gs.Notes;
+                        rightCol = Gold;
+                        rightFont = fRowBold;
+                    } else if (gs.PermEnchantId > 0) {
+                        rightTxt = gs.PermEnchantName;
+                        if (!string.IsNullOrEmpty(gs.TempEnchantName)) rightTxt += "  [" + gs.TempEnchantName + "]";
+                        rightCol = GreenOk;
+                    } else if (!string.IsNullOrEmpty(gs.TempEnchantName)) {
+                        rightTxt = "[" + gs.TempEnchantName + "]";
+                        rightCol = CyanAccent;
+                    } else if (gs.Status == "Optional (+5 Res only)") {
+                        rightTxt = "Optional (+5 Res only)";
+                        rightCol = TextSub;
+                    } else {
+                        rightTxt = "—";
+                        rightCol = Color.FromArgb(95, 102, 120);
+                    }
+
+                    rightTxt = Trunc(g, rightTxt, rightFont, rightCard.Width - 310);
+                    using (var brR = new SolidBrush(rightCol)) {
+                        g.DrawString(rightTxt, rightFont, brR, new RectangleF(rightCard.X + 298, gy, rightCard.Width - 308, rowH), sfLeft);
+                    }
+                    gy += rowH;
+                }
+
+                y += bodyH + 14;
+
+                // 4. Optional Flex / Offspec Callout Box (separate from Main Spec Grade)
+                if (flexBoxH > 0) {
+                    var flexRect = new Rectangle(pad, y, W - pad * 2, flexBoxH);
+                    FillRoundRect(g, flexRect, 10, FlexBlueBg, FlexBorder);
+                    using (var brFlexTitle = new SolidBrush(CyanAccent)) {
+                        g.DrawString("FLEX / OFFSPEC DETECTED  (AUDITED SEPARATELY — DOES NOT AFFECT MAIN SPEC GRADE)", fSmallB, brFlexTitle, flexRect.X + 16, flexRect.Y + 11);
+                    }
+                    string fLine = Trunc(g, r.FlexSummary, fRowBold, flexRect.Width - 32);
+                    g.DrawString(fLine, fRowBold, brText, flexRect.X + 16, flexRect.Y + 36);
+                    y += flexBoxH + 12;
+                }
+
+                // 5. Footer
+                string foot = string.Format("WoW Forever Raid Audit  •  Pricing: {0}  •  Generated {1}", pricingLabel, DateTime.Now.ToString("MMM dd, yyyy"));
+                g.DrawString(foot, fSmall, brSub, new RectangleF(pad, y, W - pad * 2, footerH), sfRight);
+            }
+        }
+        return bmp;
+    }
+
+    private static void DrawKpi(Graphics g, Rectangle r, string title, string value, string sub, Color valColor, Font fLbl, Font fVal, Font fSub) {
+        FillRoundRect(g, r, 8, CardBg, CardBorder);
+        using (var brLbl = new SolidBrush(TextSub))
+        using (var brVal = new SolidBrush(valColor)) {
+            g.DrawString(title, fLbl, brLbl, r.X + 14, r.Y + 9);
+            g.DrawString(value, fVal, brVal, r.X + 12, r.Y + 24);
+            g.DrawString(sub, fSub, brLbl, r.X + 14, r.Y + 51);
+        }
+    }
+}
+
+public class UpdateInfo {
+    public string LatestVersion;
+    public string Notes;
+    public string ExeUrl;
+    public string ItemsUrl;
+    public string EnchantsUrl;
+    public bool HasUpdate;
+}
+
+public static class AppUpdater {
+    public const string AppVersion = "1.0.0";
+    public const string RepoSlug   = "ulkdome-bit/wow-forever-raid-audit";
+    public const string Branch     = "main";
+
+    private static string ExtractJsonString(string json, string key) {
+        var m = Regex.Match(json, "\"" + Regex.Escape(key) + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+        if (!m.Success) return "";
+        return m.Groups[1].Value.Replace("\\n", "\n").Replace("\\r", "").Replace("\\\"", "\"").Replace("\\\\", "\\");
+    }
+
+    private static Version ParseVer(string v) {
+        if (string.IsNullOrEmpty(v)) return new Version(0, 0, 0);
+        v = v.Trim().TrimStart('v', 'V');
+        Version parsed;
+        return Version.TryParse(v, out parsed) ? parsed : new Version(0, 0, 0);
+    }
+
+    public static UpdateInfo CheckForUpdate() {
+        ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // TLS 1.2
+        var cur = ParseVer(AppVersion);
+        var info = new UpdateInfo {
+            LatestVersion = AppVersion,
+            Notes = "",
+            ExeUrl = "https://raw.githubusercontent.com/" + RepoSlug + "/" + Branch + "/WowForeverRaidAudit.exe",
+            ItemsUrl = "https://raw.githubusercontent.com/" + RepoSlug + "/" + Branch + "/wowf_items.tsv",
+            EnchantsUrl = "https://raw.githubusercontent.com/" + RepoSlug + "/" + Branch + "/wowf_enchants.tsv",
+            HasUpdate = false
+        };
+
+        using (var wc = new WebClient()) {
+            wc.Encoding = Encoding.UTF8;
+            wc.Headers.Add("User-Agent", "WowForeverRaidAudit/" + AppVersion);
+
+            // 1. Check version.json directly on GitHub main branch (instant updates on git push!)
+            try {
+                string rawUrl = "https://raw.githubusercontent.com/" + RepoSlug + "/" + Branch + "/version.json?t=" + DateTime.UtcNow.Ticks;
+                string json = wc.DownloadString(rawUrl);
+                string ver = ExtractJsonString(json, "version");
+                if (!string.IsNullOrEmpty(ver)) {
+                    info.LatestVersion = ver.TrimStart('v', 'V');
+                    info.Notes = ExtractJsonString(json, "notes");
+                    string uExe = ExtractJsonString(json, "exe_url");
+                    string uItm = ExtractJsonString(json, "items_url");
+                    string uEnc = ExtractJsonString(json, "enchants_url");
+                    if (!string.IsNullOrEmpty(uExe)) info.ExeUrl = uExe;
+                    if (!string.IsNullOrEmpty(uItm)) info.ItemsUrl = uItm;
+                    if (!string.IsNullOrEmpty(uEnc)) info.EnchantsUrl = uEnc;
+                }
+            } catch { }
+
+            // 2. Also check latest GitHub Release (if a newer tag exists, prefer it)
+            try {
+                string relJson = wc.DownloadString("https://api.github.com/repos/" + RepoSlug + "/releases/latest");
+                string tag = ExtractJsonString(relJson, "tag_name");
+                if (ParseVer(tag) > ParseVer(info.LatestVersion)) {
+                    info.LatestVersion = tag.TrimStart('v', 'V');
+                    string body = ExtractJsonString(relJson, "body");
+                    if (!string.IsNullOrEmpty(body)) info.Notes = body;
+                    var mAsset = Regex.Match(relJson, @"""browser_download_url""\s*:\s*""([^""]*WowForeverRaidAudit\.exe)""");
+                    if (mAsset.Success) info.ExeUrl = mAsset.Groups[1].Value;
+                }
+            } catch { }
+        }
+
+        info.HasUpdate = ParseVer(info.LatestVersion) > cur;
+        return info;
+    }
+
+    public static void DownloadAndApplyUpdate(UpdateInfo info) {
+        ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
+        string currentExe = Process.GetCurrentProcess().MainModule.FileName;
+        string appDir = Path.GetDirectoryName(currentExe);
+        string newExe = currentExe + ".new";
+
+        using (var wc = new WebClient()) {
+            wc.Headers.Add("User-Agent", "WowForeverRaidAudit/" + AppVersion);
+            byte[] exeBytes = wc.DownloadData(info.ExeUrl + "?t=" + DateTime.UtcNow.Ticks);
+            // Validate Windows PE executable magic ("MZ") and reasonable size
+            if (exeBytes.Length < 30000 || exeBytes[0] != 0x4D || exeBytes[1] != 0x5A)
+                throw new Exception("Downloaded update file is not a valid Windows executable.");
+            File.WriteAllBytes(newExe, exeBytes);
+
+            // Refresh bundled DB2 TSVs if available
+            try {
+                if (!string.IsNullOrEmpty(info.ItemsUrl)) {
+                    byte[] ib = wc.DownloadData(info.ItemsUrl + "?t=" + DateTime.UtcNow.Ticks);
+                    if (ib.Length > 10000) File.WriteAllBytes(Path.Combine(appDir, "wowf_items.tsv"), ib);
+                }
+            } catch { }
+            try {
+                if (!string.IsNullOrEmpty(info.EnchantsUrl)) {
+                    byte[] eb = wc.DownloadData(info.EnchantsUrl + "?t=" + DateTime.UtcNow.Ticks);
+                    if (eb.Length > 1000) File.WriteAllBytes(Path.Combine(appDir, "wowf_enchants.tsv"), eb);
+                }
+            } catch { }
+        }
+
+        // Write self-deleting swap & relaunch batch script
+        string batPath = Path.Combine(Path.GetTempPath(), "wf_raid_audit_update_" + Process.GetCurrentProcess().Id + ".cmd");
+        bool isGitRepo = Directory.Exists(Path.Combine(appDir, ".git"));
+        var sb = new StringBuilder();
+        sb.AppendLine("@echo off");
+        sb.AppendLine("timeout /t 2 /nobreak >nul");
+        sb.AppendLine("move /y \"" + newExe + "\" \"" + currentExe + "\" >nul");
+        if (isGitRepo) {
+            sb.AppendLine("pushd \"" + appDir + "\"");
+            sb.AppendLine("git pull --ff-only >nul 2>&1");
+            sb.AppendLine("popd");
+        }
+        sb.AppendLine("start \"\" \"" + currentExe + "\"");
+        sb.AppendLine("del \"%~f0\"");
+        File.WriteAllText(batPath, sb.ToString(), Encoding.ASCII);
+
+        var psi = new ProcessStartInfo {
+            FileName = "cmd.exe",
+            Arguments = "/c \"" + batPath + "\"",
+            WindowStyle = ProcessWindowStyle.Hidden,
+            CreateNoWindow = true,
+            UseShellExecute = false
+        };
+        Process.Start(psi);
+    }
+}
+
+public class MainForm : Form {
+    private ComboBox cbLog, cbZone, cbAmmo, cbPriceDay;
+    private TextBox txtAuctionator;
+    private CheckBox chkAnon, chkDemonic, chkHideAmmo;
+    private Button btnBrowseLog, btnBrowseAuc, btnRun, btnCopyMd, btnExportCsv, btnSyncDb, btnCheckUpdate;
+    private Label lblSummary, lblRoles, lblStatus, lblDetailTitle, lblDetailMeta, lblGearHdr;
+    private ComboBox cbGearSpec;
+    private TabControl tabs;
+    private SplitContainer mainSplit, detailSplit;
+    private DataGridView gridSpend, gridHygiene, gridPlayerConsumes, gridPlayerGear;
+    private Button btnCopyPlayer, btnCopyCardImg, btnSaveCardImg;
+
+    private Dictionary<string, AuctionatorEntry> cachedPrices;
+    private string cachedAucPath = "";
+    private AuditSummary lastSummary;
+    private RaiderResult selectedRaider;
+
+    private static readonly Color BgDark = Color.FromArgb(24, 26, 32);
+    private static readonly Color PanelDark = Color.FromArgb(34, 37, 46);
+    private static readonly Color InputDark = Color.FromArgb(46, 50, 62);
+    private static readonly Color GoldAccent = Color.FromArgb(240, 195, 78);
+    private static readonly Color TextLight = Color.FromArgb(236, 238, 244);
+    private static readonly Color TextMuted = Color.FromArgb(165, 172, 188);
+    private static readonly Color WarnRed = Color.FromArgb(245, 105, 105);
+    private static readonly Color WarnOrange = Color.FromArgb(245, 180, 82);
+    private static readonly Color OkGreen = Color.FromArgb(115, 215, 145);
+
+    private static readonly Dictionary<string, Color> ClassColors = new Dictionary<string, Color> {
+        {"Druid",   Color.FromArgb(255, 125, 10)},
+        {"Hunter",  Color.FromArgb(171, 212, 115)},
+        {"Mage",    Color.FromArgb(105, 204, 240)},
+        {"Paladin", Color.FromArgb(245, 140, 186)},
+        {"Priest",  Color.FromArgb(245, 245, 245)},
+        {"Rogue",   Color.FromArgb(255, 245, 105)},
+        {"Shaman",  Color.FromArgb(64, 156, 255)},
+        {"Warlock", Color.FromArgb(164, 146, 232)},
+        {"Warrior", Color.FromArgb(215, 175, 130)}
+    };
+
+    public MainForm() {
+        Text = "WoW Forever — Post-Raid Consume & Hygiene Auditor  v" + AppUpdater.AppVersion;
+        Size = new Size(1340, 880);
+        MinimumSize = new Size(1060, 680);
+        StartPosition = FormStartPosition.CenterScreen;
+        BackColor = BgDark;
+        ForeColor = TextLight;
+        Font = new Font("Segoe UI", 9.5f);
+
+        BuildUI();
+        PopulateDefaults();
+        Shown += async (s, e) => await CheckForUpdatesAsync(true);
+    }
+
+    private void BuildUI() {
+        var top = new Panel { Dock = DockStyle.Top, Height = 148, BackColor = PanelDark, Padding = new Padding(12, 10, 12, 8) };
+
+        AddLabel(top, "Combat Log:", 12, 14);
+        cbLog = new ComboBox { Left = 96, Top = 10, Width = 445, DropDownStyle = ComboBoxStyle.DropDown, BackColor = InputDark, ForeColor = TextLight, FlatStyle = FlatStyle.Flat };
+        btnBrowseLog = MakeBtn("...", 546, 9, 34, 25);
+        btnBrowseLog.Click += (s, e) => BrowseFile(cbLog, "Combat Logs (*.txt)|*.txt|All Files|*.*");
+
+        AddLabel(top, "Auctionator:", 598, 14);
+        txtAuctionator = new TextBox { Left = 682, Top = 11, Width = 500, BackColor = InputDark, ForeColor = TextLight, BorderStyle = BorderStyle.FixedSingle, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
+        btnBrowseAuc = MakeBtn("...", 1188, 9, 34, 25);
+        btnBrowseAuc.Anchor = AnchorStyles.Top | AnchorStyles.Right;
+        btnBrowseAuc.Click += (s, e) => {
+            using (var dlg = new OpenFileDialog { Filter = "Auctionator.lua|Auctionator.lua|Lua Files (*.lua)|*.lua" }) {
+                if (dlg.ShowDialog() == DialogResult.OK) { txtAuctionator.Text = dlg.FileName; cachedPrices = null; LoadPriceDays(); }
+            }
+        };
+
+        AddLabel(top, "Raid Zone:", 12, 52);
+        cbZone = new ComboBox { Left = 96, Top = 48, Width = 155, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = InputDark, ForeColor = TextLight, FlatStyle = FlatStyle.Flat };
+        cbZone.Items.AddRange(new object[] { "All Raid Zones", "Hyjal Summit", "The Barrow Deeps", "Onyxia's Lair" });
+        cbZone.SelectedIndex = 1;
+
+        AddLabel(top, "Pricing:", 268, 52);
+        cbPriceDay = new ComboBox { Left = 324, Top = 48, Width = 190, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = InputDark, ForeColor = TextLight, FlatStyle = FlatStyle.Flat };
+        cbPriceDay.Items.Add("Latest Live Scan");
+        cbPriceDay.SelectedIndex = 0;
+
+        AddLabel(top, "Hunter Ammo:", 530, 52);
+        cbAmmo = new ComboBox { Left = 626, Top = 48, Width = 135, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = InputDark, ForeColor = TextLight, FlatStyle = FlatStyle.Flat };
+        cbAmmo.Items.AddRange(new object[] { "Thorium", "Swiftfeather", "None" });
+        cbAmmo.SelectedIndex = 0;
+
+        chkAnon = new CheckBox { Text = "Hide Names (Class & Role)", Left = 780, Top = 50, Width = 185, ForeColor = TextLight };
+        chkAnon.CheckedChanged += (s, e) => { if (lastSummary != null) RenderAll(lastSummary); };
+        chkDemonic = new CheckBox { Text = "Demonic = Dark Rune", Left = 975, Top = 50, Width = 175, ForeColor = TextLight, Checked = true };
+
+        btnRun = MakeBtn("Run Full Raid Audit", 12, 92, 165, 36);
+        btnRun.BackColor = Color.FromArgb(46, 134, 95);
+        btnRun.Font = new Font("Segoe UI", 10f, FontStyle.Bold);
+        btnRun.Click += async (s, e) => await RunAuditAsync();
+
+        btnCopyMd = MakeBtn("Copy Active Tab (Discord)", 190, 92, 195, 36);
+        btnCopyMd.Enabled = false;
+        btnCopyMd.Click += (s, e) => CopyDiscord();
+
+        btnExportCsv = MakeBtn("Export CSV...", 398, 92, 115, 36);
+        btnExportCsv.Enabled = false;
+        btnExportCsv.Click += (s, e) => ExportCsv();
+
+        btnSyncDb = MakeBtn("Sync Forever DB", 522, 92, 122, 36);
+        btnSyncDb.Click += async (s, e) => await SyncDbAsync();
+
+        btnCheckUpdate = MakeBtn("Check Updates", 652, 92, 112, 36);
+        btnCheckUpdate.Click += async (s, e) => await CheckForUpdatesAsync(false);
+
+        chkHideAmmo = new CheckBox { Text = "Hide arrow type", Left = 774, Top = 100, Width = 122, ForeColor = TextMuted, Checked = true };
+        lblStatus = new Label { Text = "Ready. Click 'Run Full Raid Audit' to parse.", Left = 900, Top = 101, Width = 370, ForeColor = TextMuted, TextAlign = ContentAlignment.MiddleRight, Anchor = AnchorStyles.Top | AnchorStyles.Right };
+
+        top.Controls.AddRange(new Control[] { cbLog, btnBrowseLog, txtAuctionator, btnBrowseAuc, cbZone, cbPriceDay, cbAmmo, chkAnon, chkDemonic, btnRun, btnCopyMd, btnExportCsv, btnSyncDb, btnCheckUpdate, chkHideAmmo, lblStatus });
+
+        var summaryPanel = new Panel { Dock = DockStyle.Top, Height = 58, BackColor = Color.FromArgb(29, 32, 40), Padding = new Padding(12, 6, 12, 6) };
+        lblSummary = new Label { Text = "No raid loaded yet.", Dock = DockStyle.Top, Height = 24, Font = new Font("Segoe UI", 10.5f, FontStyle.Bold), ForeColor = GoldAccent };
+        lblRoles = new Label { Text = "Role Averages & Hygiene Summary: —", Dock = DockStyle.Bottom, Height = 22, Font = new Font("Segoe UI", 9.5f), ForeColor = TextMuted };
+        summaryPanel.Controls.Add(lblSummary);
+        summaryPanel.Controls.Add(lblRoles);
+
+        tabs = new TabControl { Dock = DockStyle.Fill, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold) };
+        var tabSpend = new TabPage("  Consume Spend  ") { BackColor = BgDark, ForeColor = TextLight };
+        var tabHygiene = new TabPage("  Raid Hygiene & Behavior Audit  ") { BackColor = BgDark, ForeColor = TextLight };
+
+        gridSpend = CreateGrid();
+        gridSpend.CellFormatting += GridSpend_CellFormatting;
+        gridSpend.SelectionChanged += (s, e) => OnGridRowSelected(gridSpend);
+        gridSpend.CellClick += (s, e) => OnGridRowSelected(gridSpend);
+        tabSpend.Controls.Add(gridSpend);
+
+        gridHygiene = CreateGrid();
+        gridHygiene.CellFormatting += GridHygiene_CellFormatting;
+        gridHygiene.SelectionChanged += (s, e) => OnGridRowSelected(gridHygiene);
+        gridHygiene.CellClick += (s, e) => OnGridRowSelected(gridHygiene);
+        tabHygiene.Controls.Add(gridHygiene);
+
+        tabs.TabPages.Add(tabSpend);
+        tabs.TabPages.Add(tabHygiene);
+        tabs.SelectedIndexChanged += (s, e) => {
+            UpdateSummaryBar();
+            OnGridRowSelected(tabs.SelectedIndex == 0 ? gridSpend : gridHygiene);
+        };
+
+        // Click-a-person full breakdown panel (bottom half of vertical SplitContainer)
+        var detailHeader = new Panel { Dock = DockStyle.Top, Height = 44, BackColor = Color.FromArgb(34, 38, 48), Padding = new Padding(12, 4, 12, 4) };
+        var detailBtnPanel = new Panel { Dock = DockStyle.Right, Width = 388, BackColor = Color.Transparent };
+
+        btnCopyCardImg = MakeBtn("Copy Review Card (Image)", 4, 4, 186, 29);
+        btnCopyCardImg.BackColor = Color.FromArgb(46, 118, 168);
+        btnCopyCardImg.Font = new Font("Segoe UI", 9f, FontStyle.Bold);
+        btnCopyCardImg.Enabled = false;
+        btnCopyCardImg.Click += (s, e) => CopyPlayerCardImage();
+
+        btnSaveCardImg = MakeBtn("Save PNG...", 196, 4, 94, 29);
+        btnSaveCardImg.Enabled = false;
+        btnSaveCardImg.Click += (s, e) => SavePlayerCardImage();
+
+        btnCopyPlayer = MakeBtn("Copy Text", 296, 4, 88, 29);
+        btnCopyPlayer.Enabled = false;
+        btnCopyPlayer.Click += (s, e) => CopyPlayerDiscord();
+
+        detailBtnPanel.Controls.AddRange(new Control[] { btnCopyCardImg, btnSaveCardImg, btnCopyPlayer });
+
+        var detailTxtPanel = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent };
+        lblDetailTitle = new Label { Text = "Click any raider above to inspect full Consumes, Gear & Enchants breakdown", Dock = DockStyle.Top, Height = 20, Font = new Font("Segoe UI", 10f, FontStyle.Bold), ForeColor = GoldAccent, AutoEllipsis = true };
+        lblDetailMeta = new Label { Text = "", Dock = DockStyle.Bottom, Height = 17, Font = new Font("Segoe UI", 8.5f), ForeColor = TextMuted, AutoEllipsis = true };
+        detailTxtPanel.Controls.Add(lblDetailMeta);
+        detailTxtPanel.Controls.Add(lblDetailTitle);
+
+        detailHeader.Controls.Add(detailTxtPanel);
+        detailHeader.Controls.Add(detailBtnPanel);
+
+        detailSplit = new SplitContainer {
+            Dock = DockStyle.Fill, Orientation = Orientation.Vertical,
+            BackColor = Color.FromArgb(52, 56, 70), SplitterWidth = 5
+        };
+        detailSplit.Panel1.BackColor = BgDark;
+        detailSplit.Panel2.BackColor = BgDark;
+
+        var lblLeftHdr = new Label { Text = "  ALL CONSUMES USED", Dock = DockStyle.Top, Height = 24, BackColor = Color.FromArgb(30, 34, 44), ForeColor = GoldAccent, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold), TextAlign = ContentAlignment.MiddleLeft };
+        gridPlayerConsumes = CreateGrid();
+        gridPlayerConsumes.RowTemplate.Height = 24;
+        gridPlayerConsumes.ColumnHeadersHeight = 28;
+        gridPlayerConsumes.CellFormatting += GridPlayerConsumes_CellFormatting;
+        detailSplit.Panel1.Controls.Add(gridPlayerConsumes);
+        detailSplit.Panel1.Controls.Add(lblLeftHdr);
+
+        var gearHdrPanel = new Panel { Dock = DockStyle.Top, Height = 26, BackColor = Color.FromArgb(30, 34, 44) };
+        lblGearHdr = new Label { Text = "  EQUIPPED GEAR & ENCHANTS (MAIN SPEC)", Left = 2, Top = 4, Width = 340, Height = 18, ForeColor = GoldAccent, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold) };
+        cbGearSpec = new ComboBox { Left = 350, Top = 2, Width = 280, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = InputDark, ForeColor = TextLight, FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI", 8.5f), Visible = false };
+        cbGearSpec.SelectedIndexChanged += (s, e) => RenderSelectedGearSpec();
+        gearHdrPanel.Controls.Add(lblGearHdr);
+        gearHdrPanel.Controls.Add(cbGearSpec);
+
+        gridPlayerGear = CreateGrid();
+        gridPlayerGear.RowTemplate.Height = 24;
+        gridPlayerGear.ColumnHeadersHeight = 28;
+        gridPlayerGear.CellFormatting += GridPlayerGear_CellFormatting;
+        gridPlayerGear.CellClick += (s, e) => {
+            if (e.RowIndex >= 0 && e.RowIndex < gridPlayerGear.Rows.Count) {
+                var g = gridPlayerGear.Rows[e.RowIndex].Tag as GearSlotDetail;
+                if (g != null) {
+                    lblStatus.Text = string.Format("{0}: {1} (#{2}, iLvl {3}) | Ench: {4} | {5}{6}",
+                        g.SlotName, g.ItemName, g.ItemId, g.ItemLevel, g.PermEnchantName, g.Status,
+                        string.IsNullOrEmpty(g.Notes) ? "" : " — " + g.Notes);
+                }
+            }
+        };
+        detailSplit.Panel2.Controls.Add(gridPlayerGear);
+        detailSplit.Panel2.Controls.Add(gearHdrPanel);
+
+        mainSplit = new SplitContainer {
+            Dock = DockStyle.Fill, Orientation = Orientation.Horizontal,
+            BackColor = Color.FromArgb(56, 60, 74), SplitterWidth = 6
+        };
+        mainSplit.Panel1.Controls.Add(tabs);
+        mainSplit.Panel2.Controls.Add(detailSplit);
+        mainSplit.Panel2.Controls.Add(detailHeader);
+
+        Load += (s, e) => {
+            try {
+                mainSplit.SplitterDistance = (int)(mainSplit.Height * 0.56);
+                detailSplit.SplitterDistance = (int)(detailSplit.Width * 0.44);
+            } catch { }
+        };
+
+        Controls.Add(mainSplit);
+        Controls.Add(summaryPanel);
+        Controls.Add(top);
+    }
+
+    private DataGridView CreateGrid() {
+        var g = new DataGridView {
+            Dock = DockStyle.Fill, BackgroundColor = BgDark, BorderStyle = BorderStyle.None,
+            CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal, GridColor = Color.FromArgb(48, 52, 64),
+            ReadOnly = true, AllowUserToAddRows = false, AllowUserToDeleteRows = false, AllowUserToResizeRows = false,
+            RowHeadersVisible = false, SelectionMode = DataGridViewSelectionMode.FullRowSelect,
+            EnableHeadersVisualStyles = false, AutoSizeColumnsMode = DataGridViewAutoSizeColumnsMode.Fill
+        };
+        g.ColumnHeadersDefaultCellStyle.BackColor = Color.FromArgb(40, 44, 56);
+        g.ColumnHeadersDefaultCellStyle.ForeColor = GoldAccent;
+        g.ColumnHeadersDefaultCellStyle.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+        g.ColumnHeadersHeight = 34;
+        g.DefaultCellStyle.BackColor = BgDark;
+        g.DefaultCellStyle.ForeColor = TextLight;
+        g.DefaultCellStyle.Font = new Font("Segoe UI", 9.5f, FontStyle.Regular);
+        g.DefaultCellStyle.SelectionBackColor = Color.FromArgb(56, 68, 92);
+        g.DefaultCellStyle.SelectionForeColor = Color.White;
+        g.AlternatingRowsDefaultCellStyle.BackColor = Color.FromArgb(30, 33, 41);
+        g.RowTemplate.Height = 28;
+        return g;
+    }
+
+    private void AddLabel(Panel p, string text, int x, int y) {
+        p.Controls.Add(new Label { Text = text, Left = x, Top = y, AutoSize = true, ForeColor = TextMuted });
+    }
+
+    private Button MakeBtn(string text, int x, int y, int w, int h) {
+        var b = new Button { Text = text, Left = x, Top = y, Width = w, Height = h, FlatStyle = FlatStyle.Flat, BackColor = InputDark, ForeColor = TextLight, Cursor = Cursors.Hand };
+        b.FlatAppearance.BorderColor = Color.FromArgb(72, 78, 96);
+        return b;
+    }
+
+    private void BrowseFile(ComboBox target, string filter) {
+        using (var dlg = new OpenFileDialog { Filter = filter }) {
+            if (dlg.ShowDialog() == DialogResult.OK) target.Text = dlg.FileName;
+        }
+    }
+
+    private void PopulateDefaults() {
+        string root = LocalGameData.FindWowForeverRoot();
+        if (string.IsNullOrEmpty(root)) return;
+
+        string defaultLogs = Path.Combine(root, "Logs");
+        if (Directory.Exists(defaultLogs)) {
+            var files = new DirectoryInfo(defaultLogs).GetFiles("WoWCombatLog-*.txt").OrderByDescending(f => f.LastWriteTime).ToList();
+            foreach (var f in files) cbLog.Items.Add(f.FullName);
+            if (files.Count > 0) cbLog.SelectedIndex = 0;
+        }
+        string wtfAcc = Path.Combine(root, @"WTF\Account");
+        if (Directory.Exists(wtfAcc)) {
+            try {
+                var aucFiles = Directory.GetFiles(wtfAcc, "Auctionator.lua", SearchOption.AllDirectories)
+                    .Select(p => new FileInfo(p))
+                    .OrderByDescending(fi => fi.LastWriteTime)
+                    .ToList();
+                if (aucFiles.Count > 0) {
+                    txtAuctionator.Text = aucFiles[0].FullName;
+                    LoadPriceDays();
+                }
+            } catch { }
+        }
+    }
+
+    private async Task CheckForUpdatesAsync(bool silentIfUpToDate) {
+        if (!silentIfUpToDate) {
+            btnCheckUpdate.Enabled = false;
+            lblStatus.Text = "Checking GitHub for updates...";
+        }
+        try {
+            var info = await Task.Run(() => AppUpdater.CheckForUpdate());
+            if (info.HasUpdate) {
+                string msg = string.Format("A new version of WoW Forever Raid Audit is available!\n\nCurrent version: v{0}\nLatest version:  v{1}", AppUpdater.AppVersion, info.LatestVersion);
+                if (!string.IsNullOrEmpty(info.Notes)) msg += "\n\nWhat's new:\n" + info.Notes;
+                msg += "\n\nDownload and install automatically now?";
+                var ans = MessageBox.Show(this, msg, "Update Available (v" + info.LatestVersion + ")", MessageBoxButtons.YesNo, MessageBoxIcon.Information);
+                if (ans == DialogResult.Yes) {
+                    lblStatus.Text = "Downloading update v" + info.LatestVersion + " from GitHub...";
+                    await Task.Run(() => AppUpdater.DownloadAndApplyUpdate(info));
+                    Application.Exit();
+                }
+            } else if (!silentIfUpToDate) {
+                lblStatus.Text = "Up to date (v" + AppUpdater.AppVersion + ").";
+                MessageBox.Show(this, "You are already running the latest version (v" + AppUpdater.AppVersion + ").", "Up to Date", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+        } catch (Exception ex) {
+            if (!silentIfUpToDate) {
+                lblStatus.Text = "Update check failed.";
+                MessageBox.Show(this, "Could not reach GitHub to check for updates:\n" + ex.Message, "Update Check", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
+        } finally {
+            if (!silentIfUpToDate) btnCheckUpdate.Enabled = true;
+        }
+    }
+
+    private void LoadPriceDays() {
+        Task.Run(() => {
+            try {
+                var db = CborDecoder.ParseRealm(txtAuctionator.Text, "PvP Horde");
+                cachedPrices = db;
+                cachedAucPath = txtAuctionator.Text;
+                var days = new HashSet<int>();
+                AuctionatorEntry refItem;
+                if (db.TryGetValue("13512", out refItem) || db.TryGetValue("13444", out refItem)) {
+                    foreach (var d in refItem.High.Keys) days.Add(d);
+                    foreach (var d in refItem.Low.Keys) days.Add(d);
+                }
+                var sortedDays = days.OrderByDescending(x => x).ToList();
+                var epoch = new DateTime(2020, 1, 1);
+                Invoke(new Action(() => {
+                    cbPriceDay.Items.Clear();
+                    cbPriceDay.Items.Add("Latest Live Scan");
+                    foreach (var d in sortedDays) {
+                        var dt = epoch.AddDays(d - 1);
+                        cbPriceDay.Items.Add(d + " (" + dt.ToString("MMM dd") + ")");
+                    }
+                    cbPriceDay.SelectedIndex = 0;
+                    lblStatus.Text = "Loaded " + db.Count.ToString("N0") + " Auctionator prices.";
+                }));
+            } catch (Exception ex) {
+                Invoke(new Action(() => lblStatus.Text = "Price load note: " + ex.Message));
+            }
+        });
+    }
+
+    private async Task RunAuditAsync() {
+        string logPath = cbLog.Text.Trim();
+        string aucPath = txtAuctionator.Text.Trim();
+        if (!File.Exists(logPath)) { MessageBox.Show("Combat log file not found:\n" + logPath, "Missing Log"); return; }
+        if (!File.Exists(aucPath)) { MessageBox.Show("Auctionator.lua not found:\n" + aucPath, "Missing Auctionator"); return; }
+
+        string zoneMode = cbZone.SelectedIndex == 1 ? "Hyjal" : cbZone.SelectedIndex == 2 ? "Barrow" : cbZone.SelectedIndex == 3 ? "Onyxia" : "All";
+        string ammoMode = cbAmmo.SelectedItem.ToString();
+        bool hideAmmo = chkHideAmmo.Checked;
+        bool demDark = chkDemonic.Checked;
+        int priceDay = 0;
+        if (cbPriceDay.SelectedIndex > 0) {
+            string s = cbPriceDay.SelectedItem.ToString();
+            int sp = s.IndexOf(' ');
+            int.TryParse(sp > 0 ? s.Substring(0, sp) : s, out priceDay);
+        }
+
+        btnRun.Enabled = false;
+        lblStatus.Text = "Parsing combat log (consumes + gear + enchants + deaths)...";
+        try {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            var summary = await Task.Run(() => {
+                if (cachedPrices == null || cachedAucPath != aucPath) {
+                    cachedPrices = CborDecoder.ParseRealm(aucPath, "PvP Horde");
+                    cachedAucPath = aucPath;
+                }
+                return AuditEngine.Run(logPath, cachedPrices, zoneMode, ammoMode, hideAmmo, demDark, priceDay);
+            });
+            sw.Stop();
+            // Auto-resolve any unknown item IDs via Wowhead Classic tooltip API & log any still missing to unresolved_items.txt
+            if (LocalGameData.UnresolvedItemIds.Count > 0) {
+                int missBefore = LocalGameData.UnresolvedItemIds.Count;
+                lblStatus.Text = string.Format("Resolving {0} unknown item ID(s) online...", missBefore);
+                int fixedCnt = await Task.Run(() => LocalGameData.ResolveUnresolvedOnline());
+                if (fixedCnt > 0) {
+                    summary = await Task.Run(() => AuditEngine.Run(logPath, cachedPrices, zoneMode, ammoMode, hideAmmo, demDark, priceDay));
+                }
+            } else {
+                LocalGameData.WriteUnresolvedLog(new int[0]);
+            }
+            lastSummary = summary;
+            RenderAll(summary);
+            btnCopyMd.Enabled = summary.Rows.Count > 0;
+            btnExportCsv.Enabled = summary.Rows.Count > 0;
+            string missNote = LocalGameData.UnresolvedItemIds.Count > 0
+                ? string.Format(" | {0} unresolved IDs logged to unresolved_items.txt", LocalGameData.UnresolvedItemIds.Count)
+                : string.Format(" | {0:N0} items loaded (0 missing)", LocalGameData.TotalItemsLoaded);
+            lblStatus.Text = string.Format("Parsed in {0:0.0}s ({1} raiders, {2} pulls){3}", sw.Elapsed.TotalSeconds, summary.Rows.Count, summary.TotalPulls, missNote);
+        } catch (Exception ex) {
+            MessageBox.Show("Error parsing log:\n" + ex.Message, "Audit Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            lblStatus.Text = "Error during parse.";
+        } finally {
+            btnRun.Enabled = true;
+        }
+    }
+
+    private async Task SyncDbAsync() {
+        btnSyncDb.Enabled = false;
+        lblStatus.Text = "Syncing latest WoW Forever DB2 (ItemSparse + SpellItemEnchantment) from wago.tools...";
+        try {
+            string msg = await Task.Run(() => LocalGameData.SyncFromWagoTools(cbLog.Text.Trim()));
+            lblStatus.Text = msg;
+            if (lastSummary != null) await RunAuditAsync();
+        } catch (Exception ex) {
+            MessageBox.Show("Could not sync from wago.tools:\n" + ex.Message + "\n\nLocal DBCache.bin and addon names will still be used.", "Sync Note");
+            lblStatus.Text = "Sync failed (using local cache).";
+        } finally {
+            btnSyncDb.Enabled = true;
+        }
+    }
+
+    private void UpdateSummaryBar() {
+        if (lastSummary == null || lastSummary.Rows.Count == 0) return;
+        string zones = string.Join(" + ", lastSummary.ZonesFound);
+        if (tabs.SelectedIndex == 0) {
+            lblSummary.Text = string.Format("{0}  |  {1} Pulls  |  Guild Total: {2:0.0}g ({3} Raiders)  |  Pricing: {4}",
+                zones, lastSummary.TotalPulls, lastSummary.GuildTotalG, lastSummary.Rows.Count, cbPriceDay.SelectedItem);
+            var roleParts = lastSummary.Rows.GroupBy(r => r.BaseRole)
+                .Select(g => new { Role = g.Key, Cnt = g.Count(), Avg = Math.Round(g.Average(x => x.TotalG), 1) })
+                .OrderByDescending(x => x.Avg)
+                .Select(x => string.Format("{0} ({1}): {2:0.0}g avg", x.Role, x.Cnt, x.Avg));
+            lblRoles.Text = "Role Averages:   " + string.Join("   |   ", roleParts);
+        } else {
+            lblSummary.Text = string.Format("{0} Hygiene Audit  |  Missing Core Enchants: {1} raiders  |  Bad Gear/Trinket Pulls: {2}  |  Unflasked Pulls: {3}  |  Early No-Def Deaths: {4}",
+                zones, lastSummary.TotalMissingEnchRaiders, lastSummary.TotalBadGearPulls, lastSummary.TotalUnflaskedPulls, lastSummary.TotalNoDefDeaths);
+            lblRoles.Text = "*Main Spec judged separately from Flex/Offspec (>=4 slot swap). Head/Legs* = Arcanum. Cloak required for Tanks/Melee/Hunters (optional for P1 Casters/Healers).";
+        }
+    }
+
+    private void RenderAll(AuditSummary s) {
+        UpdateSummaryBar();
+        RenderSpendGrid(s);
+        RenderHygieneGrid(s);
+        if (selectedRaider != null && s.Rows.Contains(selectedRaider)) ShowRaiderDetail(selectedRaider);
+        else if (s.Rows.Count > 0) ShowRaiderDetail(s.Rows[0]);
+    }
+
+    private void RenderSpendGrid(AuditSummary s) {
+        gridSpend.Columns.Clear();
+        gridSpend.Rows.Clear();
+        if (s.Rows.Count == 0) return;
+        bool anon = chkAnon.Checked;
+
+        AddCol(gridSpend, "#", 36, DataGridViewContentAlignment.MiddleRight);
+        if (!anon) AddCol(gridSpend, "Raider", 135, DataGridViewContentAlignment.MiddleLeft);
+        AddCol(gridSpend, "Class", 78, DataGridViewContentAlignment.MiddleLeft);
+        AddCol(gridSpend, "Role", 140, DataGridViewContentAlignment.MiddleLeft);
+        AddCol(gridSpend, "Pulls", 48, DataGridViewContentAlignment.MiddleRight);
+        AddCol(gridSpend, "Total (g)", 76, DataGridViewContentAlignment.MiddleRight, true);
+        AddCol(gridSpend, "g/Pull", 58, DataGridViewContentAlignment.MiddleRight, true);
+        AddCol(gridSpend, "Flask", 62, DataGridViewContentAlignment.MiddleRight, true);
+        AddCol(gridSpend, "Elixir", 62, DataGridViewContentAlignment.MiddleRight, true);
+        AddCol(gridSpend, "Potion", 62, DataGridViewContentAlignment.MiddleRight, true);
+        AddCol(gridSpend, "Misc", 60, DataGridViewContentAlignment.MiddleRight, true);
+        AddCol(gridSpend, "Top Ticket Items", 300, DataGridViewContentAlignment.MiddleLeft).AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
+
+        foreach (var r in s.Rows) {
+            int idx = anon
+                ? gridSpend.Rows.Add(r.Rank, r.ClassName, r.Role, r.Pulls, r.TotalG, r.PerPullG, r.FlaskG, r.ElixirG, r.PotionG, r.MiscG, r.TopItems)
+                : gridSpend.Rows.Add(r.Rank, r.Name, r.ClassName, r.Role, r.Pulls, r.TotalG, r.PerPullG, r.FlaskG, r.ElixirG, r.PotionG, r.MiscG, r.TopItems);
+            gridSpend.Rows[idx].Tag = r;
+        }
+    }
+
+    private void RenderHygieneGrid(AuditSummary s) {
+        gridHygiene.Columns.Clear();
+        gridHygiene.Rows.Clear();
+        if (s.Rows.Count == 0) return;
+        bool anon = chkAnon.Checked;
+
+        AddCol(gridHygiene, "Grade", 82, DataGridViewContentAlignment.MiddleCenter);
+        if (!anon) AddCol(gridHygiene, "Raider", 125, DataGridViewContentAlignment.MiddleLeft);
+        AddCol(gridHygiene, "Class", 70, DataGridViewContentAlignment.MiddleLeft);
+        AddCol(gridHygiene, "Role", 122, DataGridViewContentAlignment.MiddleLeft);
+        AddCol(gridHygiene, "No-Flask", 62, DataGridViewContentAlignment.MiddleCenter);
+        AddCol(gridHygiene, "No-Elix", 58, DataGridViewContentAlignment.MiddleCenter);
+        AddCol(gridHygiene, "Pots", 44, DataGridViewContentAlignment.MiddleRight);
+        AddCol(gridHygiene, "Deaths (1st/ND)", 108, DataGridViewContentAlignment.MiddleCenter);
+        AddCol(gridHygiene, "Main Enchants Missing", 155, DataGridViewContentAlignment.MiddleLeft);
+        AddCol(gridHygiene, "Main Bad Gear / Trinkets", 215, DataGridViewContentAlignment.MiddleLeft);
+        AddCol(gridHygiene, "Flex / Offspec (Separate)", 200, DataGridViewContentAlignment.MiddleLeft).AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
+
+        var hygieneSorted = s.Rows.OrderByDescending(x => x.IssueScore).ThenByDescending(x => x.BossDeaths).ToList();
+        foreach (var r in hygieneSorted) {
+            string nf = r.UnflaskedPulls + "/" + r.Pulls;
+            string ne = r.NoElixirPulls + "/" + r.Pulls;
+            string dth = string.Format("{0} ({1} / {2})", r.BossDeaths, r.FirstDeaths, r.NoDefDeaths);
+            int idx = anon
+                ? gridHygiene.Rows.Add(r.Grade, r.ClassName, r.Role, nf, ne, r.TotalPotionsUsed, dth, r.MissingEnchants, r.BadGearNotes, r.FlexSummary)
+                : gridHygiene.Rows.Add(r.Grade, r.Name, r.ClassName, r.Role, nf, ne, r.TotalPotionsUsed, dth, r.MissingEnchants, r.BadGearNotes, r.FlexSummary);
+            gridHygiene.Rows[idx].Tag = r;
+        }
+    }
+
+    private void OnGridRowSelected(DataGridView g) {
+        if (g == null || g.SelectedRows.Count == 0) return;
+        var r = g.SelectedRows[0].Tag as RaiderResult;
+        if (r != null) ShowRaiderDetail(r);
+    }
+
+    private static string FormatCopper(long c) {
+        if (c >= 10000) return string.Format("{0:0.00}g", c / 10000.0);
+        if (c >= 100) return string.Format("{0:0.#}s", c / 100.0);
+        return c + "c";
+    }
+
+    private void ShowRaiderDetail(RaiderResult r) {
+        selectedRaider = r;
+        bool anon = chkAnon.Checked;
+        string displayName = anon ? (r.ClassName + " — " + r.Role) : (r.Name + "  (" + r.ClassName + " — " + r.Role + ")");
+        lblDetailTitle.Text = string.Format("{0}   |   Total: {1:0.0}g ({2:0.0}g/pull)   |   Grade: {3}", displayName, r.TotalG, r.PerPullG, r.Grade);
+        Color clsColor;
+        lblDetailTitle.ForeColor = ClassColors.TryGetValue(r.ClassName, out clsColor) ? clsColor : GoldAccent;
+
+        var metaParts = new List<string>();
+        metaParts.Add("Pulls: " + r.Pulls);
+        metaParts.Add("No-Flask: " + r.UnflaskedPulls + "/" + r.Pulls + (r.UnflaskedEncounters.Count > 0 ? " (" + string.Join(", ", r.UnflaskedEncounters.Distinct().Take(3)) + ")" : ""));
+        metaParts.Add("No-Elixir: " + r.NoElixirPulls + "/" + r.Pulls);
+        metaParts.Add("Pots: " + r.TotalPotionsUsed);
+        metaParts.Add(string.Format("Deaths: {0} ({1} first / {2} early no-def)", r.BossDeaths, r.FirstDeaths, r.NoDefDeaths));
+        if (r.NoDefDeathEncounters.Count > 0) metaParts.Add("No-Def on: " + string.Join(", ", r.NoDefDeathEncounters.Distinct().Take(3)));
+        lblDetailMeta.Text = string.Join("   |   ", metaParts);
+        btnCopyPlayer.Enabled = true;
+        btnCopyCardImg.Enabled = true;
+        btnSaveCardImg.Enabled = true;
+
+        // Populate Consumes grid
+        gridPlayerConsumes.Columns.Clear();
+        gridPlayerConsumes.Rows.Clear();
+        AddCol(gridPlayerConsumes, "Consume", 180, DataGridViewContentAlignment.MiddleLeft).AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
+        AddCol(gridPlayerConsumes, "Cat", 56, DataGridViewContentAlignment.MiddleCenter);
+        AddCol(gridPlayerConsumes, "Qty", 48, DataGridViewContentAlignment.MiddleRight);
+        AddCol(gridPlayerConsumes, "Unit", 64, DataGridViewContentAlignment.MiddleRight);
+        AddCol(gridPlayerConsumes, "Total (g)", 68, DataGridViewContentAlignment.MiddleRight, true);
+        AddCol(gridPlayerConsumes, "%", 46, DataGridViewContentAlignment.MiddleRight);
+        foreach (var cd in r.Consumes) {
+            gridPlayerConsumes.Rows.Add(cd.Name, cd.Category, cd.Count, FormatCopper(cd.UnitCopper), cd.TotalG, cd.Pct.ToString("0.0") + "%");
+        }
+        if (r.Consumes.Count == 0) gridPlayerConsumes.Rows.Add("(No tracked consumes logged)", "", "", "", 0.0, "");
+
+        // Configure Main Spec vs Flex Spec gear selector
+        cbGearSpec.Items.Clear();
+        if (r.FlexPulls > 0) {
+            lblGearHdr.Text = "  EQUIPPED GEAR & ENCHANTS  |  Viewing:";
+            cbGearSpec.Items.Add(string.Format("Main Spec ({0} pulls — Grade: {1})", r.MainPulls, r.Grade));
+            cbGearSpec.Items.Add(string.Format("Flex / Offspec ({0} pulls: {1} — {2})", r.FlexPulls, r.FlexEncounters, r.FlexGrade));
+            cbGearSpec.Visible = true;
+            cbGearSpec.SelectedIndex = 0; // triggers RenderSelectedGearSpec()
+        } else {
+            lblGearHdr.Text = string.Format("  EQUIPPED GEAR & ENCHANTS (MAIN SPEC — {0} pulls)", r.MainPulls);
+            cbGearSpec.Visible = false;
+            RenderGearList(r.GearSlots);
+        }
+    }
+
+    private void RenderSelectedGearSpec() {
+        if (selectedRaider == null) return;
+        bool showFlex = cbGearSpec.Visible && cbGearSpec.SelectedIndex == 1;
+        RenderGearList(showFlex ? selectedRaider.FlexGearSlots : selectedRaider.GearSlots);
+    }
+
+    private void RenderGearList(List<GearSlotDetail> slots) {
+        gridPlayerGear.Columns.Clear();
+        gridPlayerGear.Rows.Clear();
+        AddCol(gridPlayerGear, "Slot", 68, DataGridViewContentAlignment.MiddleLeft);
+        AddCol(gridPlayerGear, "Equipped Item", 185, DataGridViewContentAlignment.MiddleLeft);
+        AddCol(gridPlayerGear, "iLvl", 38, DataGridViewContentAlignment.MiddleRight);
+        AddCol(gridPlayerGear, "Enchant", 175, DataGridViewContentAlignment.MiddleLeft);
+        AddCol(gridPlayerGear, "Temp / Stone / Oil", 120, DataGridViewContentAlignment.MiddleLeft);
+        AddCol(gridPlayerGear, "Status / Pull Flags", 150, DataGridViewContentAlignment.MiddleLeft).AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
+        foreach (var g in slots) {
+            string statusTxt = string.IsNullOrEmpty(g.Notes) ? g.Status
+                             : (g.Status == "OK" || g.Status == "—" || g.Status == "Swap unenchanted" ? g.Notes : g.Status + ": " + g.Notes);
+            int idx = gridPlayerGear.Rows.Add(g.SlotName, g.ItemName, g.ItemLevel > 0 ? (object)g.ItemLevel : "", g.PermEnchantName, g.TempEnchantName, statusTxt);
+            gridPlayerGear.Rows[idx].Tag = g;
+            gridPlayerGear.Rows[idx].Cells[5].ToolTipText = statusTxt;
+        }
+    }
+
+    private void GridPlayerConsumes_CellFormatting(object sender, DataGridViewCellFormattingEventArgs e) {
+        if (e.RowIndex < 0 || e.Value == null) return;
+        string col = gridPlayerConsumes.Columns[e.ColumnIndex].Name;
+        if (col == "Total (g)") { e.CellStyle.ForeColor = GoldAccent; e.CellStyle.Font = new Font("Segoe UI", 9f, FontStyle.Bold); }
+        else if (col == "Cat") {
+            string v = e.Value.ToString();
+            if (v == "Flask") e.CellStyle.ForeColor = Color.FromArgb(190, 145, 255);
+            else if (v == "Elixir") e.CellStyle.ForeColor = Color.FromArgb(115, 215, 145);
+            else if (v == "Potion") e.CellStyle.ForeColor = Color.FromArgb(105, 204, 240);
+            else e.CellStyle.ForeColor = TextMuted;
+        }
+    }
+
+    private void GridPlayerGear_CellFormatting(object sender, DataGridViewCellFormattingEventArgs e) {
+        if (e.RowIndex < 0 || e.Value == null) return;
+        var g = gridPlayerGear.Rows[e.RowIndex].Tag as GearSlotDetail;
+        if (g == null) return;
+        string col = gridPlayerGear.Columns[e.ColumnIndex].Name;
+        if (col == "Enchant" || col == "Status / Pull Flags") {
+            if (g.IsBad) { e.CellStyle.ForeColor = WarnRed; e.CellStyle.Font = new Font("Segoe UI", 9f, FontStyle.Bold); }
+            else if (g.IsMissingCore) { e.CellStyle.ForeColor = WarnOrange; e.CellStyle.Font = new Font("Segoe UI", 9f, FontStyle.Bold); }
+            else if (g.IsMissingHeadLeg) { e.CellStyle.ForeColor = GoldAccent; e.CellStyle.Font = new Font("Segoe UI", 9f, FontStyle.Bold); }
+            else if (col == "Enchant" && g.PermEnchantId > 0) { e.CellStyle.ForeColor = OkGreen; }
+        } else if (col == "Temp / Stone / Oil" && g.TempEnchantId > 0) {
+            e.CellStyle.ForeColor = Color.FromArgb(105, 204, 240);
+        }
+    }
+
+    private void CopyPlayerDiscord() {
+        if (selectedRaider == null) return;
+        var r = selectedRaider;
+        bool anon = chkAnon.Checked;
+        string who = anon ? (r.ClassName + " (" + r.Role + ")") : (r.Name + " — " + r.ClassName + " (" + r.Role + ")");
+        var sb = new StringBuilder();
+        sb.AppendLine(string.Format("### Player Audit: {0}", who));
+        sb.AppendLine(string.Format("**Spend:** `{0:0.0}g` ({1} pulls, `{2:0.0}g`/pull) · **Grade:** `{3}` · **No-Flask:** `{4}/{1}` · **Pots:** `{5}` · **Deaths:** `{6}` (`{7}` 1st / `{8}` no-def)",
+            r.TotalG, r.Pulls, r.PerPullG, r.Grade, r.UnflaskedPulls, r.TotalPotionsUsed, r.BossDeaths, r.FirstDeaths, r.NoDefDeaths));
+        sb.AppendLine("**Consumes Used:**");
+        sb.AppendLine("```");
+        sb.AppendLine(string.Format("{0,-30} {1,-7} {2,5} {3,8} {4,7}", "Consume", "Cat", "Qty", "Unit", "Total"));
+        sb.AppendLine(new string('-', 62));
+        foreach (var cd in r.Consumes) {
+            string nm = cd.Name.Length > 30 ? cd.Name.Substring(0, 30) : cd.Name;
+            sb.AppendLine(string.Format("{0,-30} {1,-7} {2,5} {3,8} {4,6:0.0}g", nm, cd.Category, cd.Count, FormatCopper(cd.UnitCopper), cd.TotalG));
+        }
+        sb.AppendLine("```");
+        sb.AppendLine("**Main Spec Enchants & Gear (" + r.MainPulls + " pulls):**");
+        sb.AppendLine("```");
+        sb.AppendLine(string.Format("{0,-9} {1,-26} {2,-28} {3}", "Slot", "Item", "Enchant", "Notes"));
+        sb.AppendLine(new string('-', 78));
+        foreach (var g in r.GearSlots) {
+            if (g.ItemId == 0 && g.SlotIndex >= 16) continue;
+            string it = g.ItemName.Length > 26 ? g.ItemName.Substring(0, 26) : g.ItemName;
+            string en = g.PermEnchantName.Length > 28 ? g.PermEnchantName.Substring(0, 28) : g.PermEnchantName;
+            string nt = string.IsNullOrEmpty(g.TempEnchantName) ? g.Notes : (string.IsNullOrEmpty(g.Notes) ? "[" + g.TempEnchantName + "]" : "[" + g.TempEnchantName + "] " + g.Notes);
+            sb.AppendLine(string.Format("{0,-9} {1,-26} {2,-28} {3}", g.SlotName, it, en, nt));
+        }
+        sb.AppendLine("```");
+        if (r.FlexPulls > 0) sb.AppendLine("**Flex / Offspec (Separate):** `" + r.FlexSummary + "`");
+        Clipboard.SetText(sb.ToString());
+        lblStatus.Text = "Copied full player breakdown for " + (anon ? r.ClassName : r.Name) + " to clipboard!";
+    }
+
+    private Bitmap BuildCurrentPlayerCard() {
+        string zoneLabel = (lastSummary != null && lastSummary.ZonesFound.Count > 0) ? string.Join(" + ", lastSummary.ZonesFound) : cbZone.SelectedItem.ToString();
+        string pricingLabel = cbPriceDay.SelectedItem != null ? cbPriceDay.SelectedItem.ToString() : "Latest Live Scan";
+        bool showFlex = cbGearSpec.Visible && cbGearSpec.SelectedIndex == 1;
+        return ReviewCardRenderer.Render(selectedRaider, zoneLabel, pricingLabel, chkAnon.Checked, showFlex);
+    }
+
+    private void CopyPlayerCardImage() {
+        if (selectedRaider == null) return;
+        using (var bmp = BuildCurrentPlayerCard()) {
+            Clipboard.SetImage(bmp);
+        }
+        lblStatus.Text = "Copied Review Card IMAGE for " + (chkAnon.Checked ? selectedRaider.ClassName : selectedRaider.Name) + " — press Ctrl+V directly into Discord!";
+    }
+
+    private void SavePlayerCardImage() {
+        if (selectedRaider == null) return;
+        string safeName = Regex.Replace(chkAnon.Checked ? (selectedRaider.ClassName + "_" + selectedRaider.Role) : selectedRaider.Name, @"[^A-Za-z0-9_-]", "_");
+        using (var dlg = new SaveFileDialog { Filter = "PNG Image (*.png)|*.png", FileName = "raid_review_" + safeName + "_" + DateTime.Now.ToString("yyyyMMdd") + ".png" }) {
+            if (dlg.ShowDialog() != DialogResult.OK) return;
+            using (var bmp = BuildCurrentPlayerCard()) {
+                bmp.Save(dlg.FileName, ImageFormat.Png);
+            }
+            lblStatus.Text = "Saved Review Card PNG to " + Path.GetFileName(dlg.FileName);
+        }
+    }
+
+    private DataGridViewTextBoxColumn AddCol(DataGridView g, string header, int minWidth, DataGridViewContentAlignment align, bool isFloat = false) {
+        var col = new DataGridViewTextBoxColumn {
+            HeaderText = header, Name = header, MinimumWidth = minWidth, Width = minWidth,
+            AutoSizeMode = DataGridViewAutoSizeColumnMode.None,
+            DefaultCellStyle = new DataGridViewCellStyle { Alignment = align }
+        };
+        if (isFloat) col.DefaultCellStyle.Format = "0.0";
+        g.Columns.Add(col);
+        return col;
+    }
+
+    private void GridSpend_CellFormatting(object sender, DataGridViewCellFormattingEventArgs e) {
+        if (e.RowIndex < 0 || e.Value == null) return;
+        string col = gridSpend.Columns[e.ColumnIndex].Name;
+        if (col == "Class") { Color c; if (ClassColors.TryGetValue(e.Value.ToString(), out c)) { e.CellStyle.ForeColor = c; e.CellStyle.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold); } }
+        else if (col == "Total (g)") { e.CellStyle.ForeColor = GoldAccent; e.CellStyle.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold); }
+    }
+
+    private void GridHygiene_CellFormatting(object sender, DataGridViewCellFormattingEventArgs e) {
+        if (e.RowIndex < 0 || e.Value == null) return;
+        string col = gridHygiene.Columns[e.ColumnIndex].Name;
+        string val = e.Value.ToString();
+        if (col == "Class") { Color c; if (ClassColors.TryGetValue(val, out c)) { e.CellStyle.ForeColor = c; e.CellStyle.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold); } }
+        else if (col == "Grade") {
+            e.CellStyle.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+            if (val.StartsWith("A")) e.CellStyle.ForeColor = OkGreen;
+            else if (val.StartsWith("B")) e.CellStyle.ForeColor = GoldAccent;
+            else if (val.StartsWith("C")) e.CellStyle.ForeColor = WarnOrange;
+            else e.CellStyle.ForeColor = WarnRed;
+        } else if (col == "Main Bad Gear / Trinkets" && val != "None") {
+            e.CellStyle.ForeColor = WarnRed;
+            e.CellStyle.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+        } else if (col == "Main Enchants Missing" && val != "None") {
+            e.CellStyle.ForeColor = val.Contains("MainHand") || val.Contains("Chest") ? WarnOrange : GoldAccent;
+        } else if (col == "Flex / Offspec (Separate)" && val != "—") {
+            e.CellStyle.ForeColor = val.Contains("Clean!") ? OkGreen : Color.FromArgb(145, 195, 255);
+        } else if (col == "No-Flask" && !val.StartsWith("0/")) {
+            e.CellStyle.ForeColor = WarnRed;
+        } else if (col == "Pots" && val == "0") {
+            e.CellStyle.ForeColor = WarnOrange;
+        }
+    }
+
+    private void CopyDiscord() {
+        if (lastSummary == null || lastSummary.Rows.Count == 0) return;
+        bool anon = chkAnon.Checked;
+        var sb = new StringBuilder();
+        string zones = string.Join(" + ", lastSummary.ZonesFound);
+
+        if (tabs.SelectedIndex == 0) {
+            sb.AppendLine(string.Format("### Raid Consume Audit — {0} ({1} pulls)", zones, lastSummary.TotalPulls));
+            sb.AppendLine(string.Format("**Guild Total:** `{0:0.0}g` ({1} raiders | Pricing: {2})", lastSummary.GuildTotalG, lastSummary.Rows.Count, cbPriceDay.SelectedItem));
+            sb.AppendLine("```");
+            if (anon) {
+                sb.AppendLine(string.Format("{0,2}  {1,-8} {2,-21} {3,7} {4,6}  {5}", "#", "Class", "Role", "Total", "g/P", "Flk / Elx / Pot / Msc"));
+                sb.AppendLine(new string('-', 74));
+                foreach (var r in lastSummary.Rows) {
+                    string brk = string.Format("{0,3:0}g/{1,3:0}g/{2,3:0}g/{3,3:0}g", r.FlaskG, r.ElixirG, r.PotionG, r.MiscG);
+                    sb.AppendLine(string.Format("{0,2}  {1,-8} {2,-21} {3,6:0.0}g {4,5:0.0}g  {5}", r.Rank, r.ClassName, r.Role, r.TotalG, r.PerPullG, brk));
+                }
+            } else {
+                sb.AppendLine(string.Format("{0,2}  {1,-18} {2,-8} {3,7} {4,6}  {5}", "#", "Raider", "Class", "Total", "g/P", "Flk / Elx / Pot / Msc"));
+                sb.AppendLine(new string('-', 71));
+                foreach (var r in lastSummary.Rows) {
+                    string brk = string.Format("{0,3:0}g/{1,3:0}g/{2,3:0}g/{3,3:0}g", r.FlaskG, r.ElixirG, r.PotionG, r.MiscG);
+                    string nm = r.Name.Length > 18 ? r.Name.Substring(0, 18) : r.Name;
+                    sb.AppendLine(string.Format("{0,2}  {1,-18} {2,-8} {3,6:0.0}g {4,5:0.0}g  {5}", r.Rank, nm, r.ClassName, r.TotalG, r.PerPullG, brk));
+                }
+            }
+            sb.AppendLine("```");
+            var roleParts = lastSummary.Rows.GroupBy(r => r.BaseRole)
+                .Select(g => new { Role = g.Key, Cnt = g.Count(), Avg = Math.Round(g.Average(x => x.TotalG), 1) })
+                .OrderByDescending(x => x.Avg)
+                .Select(x => string.Format("**{0}** ({1}): `{2:0.0}g`", x.Role, x.Cnt, x.Avg));
+            sb.AppendLine("**Role Averages:** " + string.Join(" · ", roleParts));
+        } else {
+            sb.AppendLine(string.Format("### Raid Hygiene & Prep Audit — {0} ({1} pulls)", zones, lastSummary.TotalPulls));
+            sb.AppendLine(string.Format("**Flags:** `{0}` raiders missing core enchants · `{1}` bad gear/trinket pulls · `{2}` unflasked pulls · `{3}` no-def deaths",
+                lastSummary.TotalMissingEnchRaiders, lastSummary.TotalBadGearPulls, lastSummary.TotalUnflaskedPulls, lastSummary.TotalNoDefDeaths));
+            sb.AppendLine("```");
+            var hList = lastSummary.Rows.OrderByDescending(x => x.IssueScore).ThenByDescending(x => x.BossDeaths).ToList();
+            sb.AppendLine(string.Format("{0,-11} {1,-16} {2,5} {3,4} {4,7}  {5}", "Grade", anon ? "Class/Role" : "Raider", "NoFlk", "Pots", "Dth(ND)", "Flags (Enchants / Bad Gear)"));
+            sb.AppendLine(new string('-', 86));
+            foreach (var r in hList) {
+                string who = anon ? (r.ClassName + " " + r.BaseRole.Split(' ')[0]) : r.Name;
+                if (who.Length > 16) who = who.Substring(0, 16);
+                var flags = new List<string>();
+                if (r.BadGearNotes != "None") flags.Add("GEAR: " + r.BadGearNotes);
+                if (r.MissingEnchants != "None") flags.Add("ENCH: " + r.MissingEnchants);
+                string flagStr = flags.Count > 0 ? string.Join(" | ", flags) : "Clean";
+                if (flagStr.Length > 48) flagStr = flagStr.Substring(0, 45) + "...";
+                sb.AppendLine(string.Format("{0,-11} {1,-16} {2,5} {3,4} {4,7}  {5}",
+                    r.Grade, who, r.UnflaskedPulls + "/" + r.Pulls, r.TotalPotionsUsed, r.BossDeaths + "(" + r.NoDefDeaths + ")", flagStr));
+            }
+            sb.AppendLine("```");
+        }
+
+        Clipboard.SetText(sb.ToString());
+        lblStatus.Text = "Copied " + (tabs.SelectedIndex == 0 ? "Consume Spend" : "Raid Hygiene") + " Discord table to clipboard!";
+    }
+
+    private void ExportCsv() {
+        if (lastSummary == null || lastSummary.Rows.Count == 0) return;
+        using (var dlg = new SaveFileDialog { Filter = "CSV File (*.csv)|*.csv", FileName = "raid_full_audit_" + DateTime.Now.ToString("yyyyMMdd") + ".csv" }) {
+            if (dlg.ShowDialog() != DialogResult.OK) return;
+            bool anon = chkAnon.Checked;
+            var sb = new StringBuilder();
+            sb.AppendLine(anon
+                ? "Rank,Class,Role,Pulls,TotalG,PerPullG,FlaskG,ElixirG,PotionG,MiscG,Grade,UnflaskedPulls,NoElixirPulls,PotionsUsed,BossDeaths,FirstDeaths,NoDefDeaths,MissingEnchants,BadGearNotes,TopItems"
+                : "Rank,Raider,Class,Role,Pulls,TotalG,PerPullG,FlaskG,ElixirG,PotionG,MiscG,Grade,UnflaskedPulls,NoElixirPulls,PotionsUsed,BossDeaths,FirstDeaths,NoDefDeaths,MissingEnchants,BadGearNotes,TopItems");
+            foreach (var r in lastSummary.Rows) {
+                string me = "\"" + r.MissingEnchants.Replace("\"", "\"\"") + "\"";
+                string bg = "\"" + r.BadGearNotes.Replace("\"", "\"\"") + "\"";
+                string top = "\"" + r.TopItems.Replace("\"", "\"\"") + "\"";
+                string prefix = anon ? string.Format("{0},{1},\"{2}\"", r.Rank, r.ClassName, r.Role)
+                                     : string.Format("{0},\"{1}\",{2},\"{3}\"", r.Rank, r.Name, r.ClassName, r.Role);
+                sb.AppendLine(string.Format("{0},{1},{2:0.0},{3:0.0},{4:0.0},{5:0.0},{6:0.0},{7:0.0},\"{8}\",{9},{10},{11},{12},{13},{14},{15},{16},{17}",
+                    prefix, r.Pulls, r.TotalG, r.PerPullG, r.FlaskG, r.ElixirG, r.PotionG, r.MiscG,
+                    r.Grade, r.UnflaskedPulls, r.NoElixirPulls, r.TotalPotionsUsed, r.BossDeaths, r.FirstDeaths, r.NoDefDeaths, me, bg, top));
+            }
+            File.WriteAllText(dlg.FileName, sb.ToString(), Encoding.UTF8);
+            lblStatus.Text = "Exported full CSV to " + Path.GetFileName(dlg.FileName);
+        }
+    }
+
+    [STAThread]
+    public static void Main() {
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
+        Application.Run(new MainForm());
+    }
+}
+}

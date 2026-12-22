@@ -1,0 +1,13 @@
+# Local audit outputs & user-specific logs
+output/
+*.csv
+*.png
+*.log
+unresolved_items.txt
+custom_items.tsv
+*_v*.exe
+*_card.exe
+*.tmp
+_itemsparse_raw.csv
+_ench_raw.csv
+_itemsearch_raw.csv
