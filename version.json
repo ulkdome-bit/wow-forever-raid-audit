@@ -1,6 +1,6 @@
 {
-  "version": "1.0.0",
-  "notes": "Initial release: Consume Spend (Flasks, Elixirs, Jujus, Sharpening/Weightstones, Frenzy Potions, Thistle Tea, Runes, Hunter Ammo), Raid Hygiene & Behavior Audit, Main vs Flex Spec separation, Click-to-Inspect Gear & Enchants (25,300+ WoW Forever items + exact enchant stats), 1-click Discord Review Card PNG generator, and GitHub auto-update prompt.",
+  "version": "1.1.0",
+  "notes": "Live Raid Sync & In-Game WoW AddOn (ForeverRaidAudit): Leave the app running in Live Watch (minimizes to system tray), parses every pull automatically with live-safe file sharing, and writes LiveData.lua so /reload displays up-to-date Spend, Hygiene, Enchants & Flex data directly in-game via /fra!",
   "exe_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/WowForeverRaidAudit.exe",
   "items_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_items.tsv",
   "enchants_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_enchants.tsv"

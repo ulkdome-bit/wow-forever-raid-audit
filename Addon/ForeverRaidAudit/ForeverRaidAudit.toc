@@ -1,0 +1,9 @@
+## Interface: 16001
+## Title: |cfff0c34eForever Raid Audit|r
+## Notes: Live in-game raid consume spend, enchants, and hygiene dashboard synced from WowForeverRaidAudit.exe on /reload.
+## Author: ulkdome-bit
+## Version: 1.1.0
+## SavedVariables: ForeverRaidAuditDB
+
+LiveData.lua
+ForeverRaidAudit.lua
