@@ -1440,8 +1440,7 @@ public static class AuditEngine {
                 }
 
                 if (perm == 0) {
-                    if (Array.IndexOf(coreSlots, s) >= 0) missCore.Add(slotNames[s]);
-                    else if (Array.IndexOf(headLegSlots, s) >= 0) missHL.Add(slotNames[s]);
+                    // Tracked per-slot below after identifying primary vs situational (<50%) swap item
                 }
             }
             if (badThisPull) badPullCount++;
@@ -1467,8 +1466,11 @@ public static class AuditEngine {
 
             bool isCore = Array.IndexOf(coreSlots, s) >= 0;
             bool isHL = Array.IndexOf(headLegSlots, s) >= 0;
+            // Only flag Main Spec missing enchant if the PRIMARY item in this slot is unenchanted (situational <50% swaps like resist cloaks are noted separately!)
             bool primaryMissingCore = isCore && iid > 0 && perm == 0;
             bool primaryMissingHL = isHL && iid > 0 && perm == 0;
+            if (primaryMissingCore) missCore.Add(slotNames[s]);
+            else if (primaryMissingHL) missHL.Add(slotNames[s]);
             bool hasBad = slotBadNotes.ContainsKey(s) && slotBadNotes[s].Count > 0;
 
             var altItems = new List<string>();
@@ -1921,7 +1923,7 @@ public class UpdateInfo {
 }
 
 public static class AppUpdater {
-    public const string AppVersion = "1.1.0";
+    public const string AppVersion = "1.1.1";
     public const string RepoSlug   = "ulkdome-bit/wow-forever-raid-audit";
     public const string Branch     = "main";
 
@@ -2237,19 +2239,22 @@ public class MainForm : Form {
     }
 
     private void BuildUI() {
-        var top = new Panel { Dock = DockStyle.Top, Height = 148, BackColor = PanelDark, Padding = new Padding(12, 10, 12, 8) };
+        int cw = ClientSize.Width;
+        var top = new Panel { Dock = DockStyle.Top, Width = cw, Height = 148, BackColor = PanelDark, Padding = new Padding(12, 10, 12, 8) };
 
         AddLabel(top, "Combat Log:", 12, 14);
         cbLog = new ComboBox { Left = 96, Top = 10, Width = 445, DropDownStyle = ComboBoxStyle.DropDown, BackColor = InputDark, ForeColor = TextLight, FlatStyle = FlatStyle.Flat };
         btnBrowseLog = MakeBtn("...", 546, 9, 34, 25);
         btnBrowseLog.Click += (s, e) => BrowseFile(cbLog, "Combat Logs (*.txt)|*.txt|All Files|*.*");
 
-        AddLabel(top, "Auctionator:", 598, 14);
-        txtAuctionator = new TextBox { Left = 682, Top = 11, Width = 500, BackColor = InputDark, ForeColor = TextLight, BorderStyle = BorderStyle.FixedSingle, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
-        btnBrowseAuc = MakeBtn("...", 1188, 9, 34, 25);
+        AddLabel(top, "Auctionator:", 594, 14);
+        int aucRightBtnX = cw - 48;
+        txtAuctionator = new TextBox { Left = 678, Top = 11, Width = Math.Max(220, aucRightBtnX - 684), BackColor = InputDark, ForeColor = TextLight, BorderStyle = BorderStyle.FixedSingle, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right };
+        btnBrowseAuc = MakeBtn("...", aucRightBtnX, 9, 34, 25);
         btnBrowseAuc.Anchor = AnchorStyles.Top | AnchorStyles.Right;
         btnBrowseAuc.Click += (s, e) => {
             using (var dlg = new OpenFileDialog { Filter = "Auctionator.lua|Auctionator.lua|Lua Files (*.lua)|*.lua" }) {
+                if (File.Exists(txtAuctionator.Text)) dlg.InitialDirectory = Path.GetDirectoryName(txtAuctionator.Text);
                 if (dlg.ShowDialog() == DialogResult.OK) { txtAuctionator.Text = dlg.FileName; cachedPrices = null; LoadPriceDays(); }
             }
         };
@@ -2269,10 +2274,10 @@ public class MainForm : Form {
         cbAmmo.Items.AddRange(new object[] { "Thorium", "Swiftfeather", "None" });
         cbAmmo.SelectedIndex = 0;
 
-        chkAnon = new CheckBox { Text = "Hide Names (Class & Role)", Left = 780, Top = 50, Width = 185, ForeColor = TextLight };
+        chkAnon = new CheckBox { Text = "Hide Names (Class & Role)", Left = 780, Top = 50, Width = 185, ForeColor = TextLight, UseMnemonic = false };
         chkAnon.CheckedChanged += (s, e) => { if (lastSummary != null) RenderAll(lastSummary); };
-        chkDemonic = new CheckBox { Text = "Demonic = Dark Rune", Left = 975, Top = 50, Width = 165, ForeColor = TextLight, Checked = true };
-        chkHideAmmo = new CheckBox { Text = "Hide arrow type", Left = 1148, Top = 50, Width = 130, ForeColor = TextMuted, Checked = true };
+        chkDemonic = new CheckBox { Text = "Demonic = Dark Rune", Left = 975, Top = 50, Width = 165, ForeColor = TextLight, Checked = true, UseMnemonic = false };
+        chkHideAmmo = new CheckBox { Text = "Hide arrow type", Left = 1148, Top = 50, Width = 130, ForeColor = TextMuted, Checked = true, UseMnemonic = false };
 
         btnRun = MakeBtn("Run Raid Audit", 12, 92, 138, 36);
         btnRun.BackColor = Color.FromArgb(46, 134, 95);
@@ -2301,13 +2306,13 @@ public class MainForm : Form {
         btnCheckUpdate = MakeBtn("Updates", 774, 92, 80, 36);
         btnCheckUpdate.Click += async (s, e) => await CheckForUpdatesAsync(false);
 
-        lblStatus = new Label { Text = "Ready. Enable 'Live Watch' during raid to auto-sync /reload in-game!", Left = 864, Top = 101, Width = 415, ForeColor = TextMuted, TextAlign = ContentAlignment.MiddleRight, Anchor = AnchorStyles.Top | AnchorStyles.Right };
+        lblStatus = new Label { Text = "Ready. Enable 'Live Watch' during raid to auto-sync /reload in-game!", Left = 864, Top = 101, Width = Math.Max(200, cw - 878), ForeColor = TextMuted, TextAlign = ContentAlignment.MiddleRight, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right, AutoEllipsis = true, UseMnemonic = false };
 
         top.Controls.AddRange(new Control[] { cbLog, btnBrowseLog, txtAuctionator, btnBrowseAuc, cbZone, cbPriceDay, cbAmmo, chkAnon, chkDemonic, chkHideAmmo, btnRun, btnLiveWatch, btnInstallAddon, btnCopyMd, btnExportCsv, btnSyncDb, btnCheckUpdate, lblStatus });
 
         var summaryPanel = new Panel { Dock = DockStyle.Top, Height = 58, BackColor = Color.FromArgb(29, 32, 40), Padding = new Padding(12, 6, 12, 6) };
-        lblSummary = new Label { Text = "No raid loaded yet.", Dock = DockStyle.Top, Height = 24, Font = new Font("Segoe UI", 10.5f, FontStyle.Bold), ForeColor = GoldAccent };
-        lblRoles = new Label { Text = "Role Averages & Hygiene Summary: —", Dock = DockStyle.Bottom, Height = 22, Font = new Font("Segoe UI", 9.5f), ForeColor = TextMuted };
+        lblSummary = new Label { Text = "No raid loaded yet.", Dock = DockStyle.Top, Height = 24, Font = new Font("Segoe UI", 10.5f, FontStyle.Bold), ForeColor = GoldAccent, UseMnemonic = false };
+        lblRoles = new Label { Text = "Role Averages & Hygiene Summary: —", Dock = DockStyle.Bottom, Height = 22, Font = new Font("Segoe UI", 9.5f), ForeColor = TextMuted, UseMnemonic = false };
         summaryPanel.Controls.Add(lblSummary);
         summaryPanel.Controls.Add(lblRoles);
 
@@ -2355,8 +2360,8 @@ public class MainForm : Form {
         detailBtnPanel.Controls.AddRange(new Control[] { btnCopyCardImg, btnSaveCardImg, btnCopyPlayer });
 
         var detailTxtPanel = new Panel { Dock = DockStyle.Fill, BackColor = Color.Transparent };
-        lblDetailTitle = new Label { Text = "Click any raider above to inspect full Consumes, Gear & Enchants breakdown", Dock = DockStyle.Top, Height = 20, Font = new Font("Segoe UI", 10f, FontStyle.Bold), ForeColor = GoldAccent, AutoEllipsis = true };
-        lblDetailMeta = new Label { Text = "", Dock = DockStyle.Bottom, Height = 17, Font = new Font("Segoe UI", 8.5f), ForeColor = TextMuted, AutoEllipsis = true };
+        lblDetailTitle = new Label { Text = "Click any raider above to inspect full Consumes, Gear & Enchants breakdown", Dock = DockStyle.Top, Height = 20, Font = new Font("Segoe UI", 10f, FontStyle.Bold), ForeColor = GoldAccent, AutoEllipsis = true, UseMnemonic = false };
+        lblDetailMeta = new Label { Text = "", Dock = DockStyle.Bottom, Height = 17, Font = new Font("Segoe UI", 8.5f), ForeColor = TextMuted, AutoEllipsis = true, UseMnemonic = false };
         detailTxtPanel.Controls.Add(lblDetailMeta);
         detailTxtPanel.Controls.Add(lblDetailTitle);
 
@@ -2379,7 +2384,7 @@ public class MainForm : Form {
         detailSplit.Panel1.Controls.Add(lblLeftHdr);
 
         var gearHdrPanel = new Panel { Dock = DockStyle.Top, Height = 26, BackColor = Color.FromArgb(30, 34, 44) };
-        lblGearHdr = new Label { Text = "  EQUIPPED GEAR & ENCHANTS (MAIN SPEC)", Left = 2, Top = 4, Width = 340, Height = 18, ForeColor = GoldAccent, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold) };
+        lblGearHdr = new Label { Text = "  EQUIPPED GEAR & ENCHANTS (MAIN SPEC)", Left = 2, Top = 4, Width = 340, Height = 18, ForeColor = GoldAccent, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold), UseMnemonic = false };
         cbGearSpec = new ComboBox { Left = 350, Top = 2, Width = 280, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = InputDark, ForeColor = TextLight, FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI", 8.5f), Visible = false };
         cbGearSpec.SelectedIndexChanged += (s, e) => RenderSelectedGearSpec();
         gearHdrPanel.Controls.Add(lblGearHdr);
@@ -2473,12 +2478,15 @@ public class MainForm : Form {
         string wtfAcc = Path.Combine(root, @"WTF\Account");
         if (Directory.Exists(wtfAcc)) {
             try {
-                var aucFiles = Directory.GetFiles(wtfAcc, "Auctionator.lua", SearchOption.AllDirectories)
-                    .Select(p => new FileInfo(p))
-                    .OrderByDescending(fi => fi.LastWriteTime)
-                    .ToList();
-                if (aucFiles.Count > 0) {
-                    txtAuctionator.Text = aucFiles[0].FullName;
+                // Only check ACCOUNT-LEVEL SavedVariables (WTF\Account\<ACC>\SavedVariables\Auctionator.lua), NEVER per-character SavedVariables!
+                var accountAucs = new List<FileInfo>();
+                foreach (var accDir in Directory.GetDirectories(wtfAcc)) {
+                    string cand = Path.Combine(accDir, @"SavedVariables\Auctionator.lua");
+                    if (File.Exists(cand)) accountAucs.Add(new FileInfo(cand));
+                }
+                var best = accountAucs.OrderByDescending(fi => fi.Length).ThenByDescending(fi => fi.LastWriteTime).FirstOrDefault();
+                if (best != null) {
+                    txtAuctionator.Text = best.FullName;
                     LoadPriceDays();
                 }
             } catch { }
