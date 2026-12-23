@@ -1504,8 +1504,9 @@ public static class AuditEngine {
 
                 string badLabel;
                 if (KnownBadItems.TryGetValue(iid, out badLabel)) {
-                    // Seal/Rune of the Dawn are valid on Undead bosses (Kathris the Haunted, Ancient of Decay, Time-Lost Battalion)
+                    // Seal/Rune of the Dawn are valid on Undead bosses (Gharalis the Abyssal, Kathris the Haunted, Ancient of Decay, Time-Lost Battalion)
                     bool undeadOk = badLabel.Contains("Undead-only trinket") && (
+                        snap.Encounter.IndexOf("Gharalis", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         snap.Encounter.IndexOf("Kathris", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         snap.Encounter.IndexOf("Ancient of Decay", StringComparison.OrdinalIgnoreCase) >= 0 ||
                         snap.Encounter.IndexOf("Time-Lost", StringComparison.OrdinalIgnoreCase) >= 0);
