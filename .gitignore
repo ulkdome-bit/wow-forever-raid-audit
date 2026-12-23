@@ -11,3 +11,5 @@ custom_items.tsv
 _itemsparse_raw.csv
 _ench_raw.csv
 _itemsearch_raw.csv
+wcl_config.ini
+wcl_imports/

@@ -1,7 +1,7 @@
 {
-  "version": "1.4.0",
-  "notes": "By Boss & Pulls Breakdown: Added a dedicated 'By Boss & Pulls' tab showing exact gold spent per boss, gold per pull, kill/wipe duration, potions, deaths, and plain-English gear/flask/death errors for every boss (plus a raid-wide pre-raid/trash buff reconciliation row). Click any boss to see each raider's spend on that boss and every pull's errors, with 1-click Discord copy.",
-  "exe_url": "https://github.com/ulkdome-bit/wow-forever-raid-audit/releases/download/v1.4.0/WowForeverRaidAudit.exe",
+  "version": "1.5.0",
+  "notes": "WarcraftLogs Direct Import: Added an 'Import WCL' button & dialog to import any WarcraftLogs report URL or code directly via the official WarcraftLogs v2 GraphQL API (using free Client ID/Secret saved locally in wcl_config.ini). Automatically pulls fights, CombatantInfo gear/enchants/auras, casts, buffs, hunter auto-shots, and deaths into a cached local combat log and runs the full Consume, Hygiene, By-Boss, and Discord Review Card audit!",
+  "exe_url": "https://github.com/ulkdome-bit/wow-forever-raid-audit/releases/download/v1.5.0/WowForeverRaidAudit.exe",
   "items_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_items.tsv",
   "enchants_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_enchants.tsv",
   "consumes_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_consumes.tsv"

@@ -12,6 +12,7 @@ using System.Windows.Forms;
 using System.Collections.Generic;
 using System.Text.RegularExpressions;
 using System.Linq;
+using System.Web.Script.Serialization;
 
 namespace WowForeverRaidAudit {
 
@@ -1061,6 +1062,7 @@ public static class AuditEngine {
         LocalGameData.UnresolvedItemIds.Clear();
         LocalGameData.EnsureLoaded(logPath);
 
+        bool isWclImport = logPath.IndexOf("_WCL_", StringComparison.OrdinalIgnoreCase) >= 0;
         var allowedZones = new HashSet<string>();
         var allowedMapIds = new HashSet<string>();
         if (zoneMode == "Hyjal") {
@@ -1166,7 +1168,7 @@ public static class AuditEngine {
                 if (rest.StartsWith("ZONE_CHANGE,")) {
                     var f = SplitCsv(rest, 4);
                     if (f.Count >= 3) {
-                        inZone = allowedZones.Contains(f[2]) || allowedMapIds.Contains(f[1]);
+                        inZone = (isWclImport && zoneMode == "All") || allowedZones.Contains(f[2]) || allowedMapIds.Contains(f[1]);
                         if (inZone && zonesSeen.Add(f[2])) summary.ZonesFound.Add(f[2]);
                     }
                     continue;
@@ -1223,7 +1225,7 @@ public static class AuditEngine {
 
                 if (rest.StartsWith("ZONE_CHANGE,")) {
                     var f = SplitCsv(rest, 4);
-                    inZone = (f.Count >= 3 && (allowedZones.Contains(f[2]) || allowedMapIds.Contains(f[1])));
+                    inZone = (f.Count >= 3 && ((isWclImport && zoneMode == "All") || allowedZones.Contains(f[2]) || allowedMapIds.Contains(f[1])));
                     if (!inZone) inEncounter = false;
                     continue;
                 }
@@ -2498,7 +2500,7 @@ public class UpdateInfo {
 }
 
 public static class AppUpdater {
-    public const string AppVersion = "1.4.0";
+    public const string AppVersion = "1.5.0";
     public const string RepoSlug   = "ulkdome-bit/wow-forever-raid-audit";
     public const string Branch     = "main";
 
@@ -2763,6 +2765,527 @@ public static class InGameAddonSync {
     }
 }
 
+public static class WarcraftLogsImporter {
+    private static string ConfigPath { get { return Path.Combine(LocalGameData.AppDir, "wcl_config.ini"); } }
+    public static string ImportsDir { get { return Path.Combine(LocalGameData.AppDir, "wcl_imports"); } }
+
+    public static void LoadCredentials(out string clientId, out string clientSecret, out string subdomain) {
+        clientId = ""; clientSecret = ""; subdomain = "forever";
+        try {
+            if (!File.Exists(ConfigPath)) return;
+            foreach (var raw in File.ReadAllLines(ConfigPath, Encoding.UTF8)) {
+                int eq = raw.IndexOf('=');
+                if (eq <= 0) continue;
+                string k = raw.Substring(0, eq).Trim().ToLowerInvariant();
+                string v = raw.Substring(eq + 1).Trim();
+                if (k == "client_id") clientId = v;
+                else if (k == "client_secret") clientSecret = v;
+                else if (k == "subdomain" && !string.IsNullOrEmpty(v)) subdomain = v;
+            }
+        } catch { }
+    }
+
+    public static void SaveCredentials(string clientId, string clientSecret, string subdomain) {
+        try {
+            var sb = new StringBuilder();
+            sb.AppendLine("client_id=" + (clientId ?? "").Trim());
+            sb.AppendLine("client_secret=" + (clientSecret ?? "").Trim());
+            sb.AppendLine("subdomain=" + (string.IsNullOrEmpty(subdomain) ? "forever" : subdomain.Trim()));
+            File.WriteAllText(ConfigPath, sb.ToString(), Encoding.UTF8);
+        } catch { }
+    }
+
+    public static bool ParseReportInput(string input, string defaultSub, out string subdomain, out string code) {
+        subdomain = string.IsNullOrEmpty(defaultSub) ? "forever" : defaultSub;
+        code = "";
+        if (string.IsNullOrEmpty(input)) return false;
+        string s = input.Trim();
+        var mUrl = Regex.Match(s, @"https?://([a-z0-9-]+)\.warcraftlogs\.com/reports/([A-Za-z0-9]+)", RegexOptions.IgnoreCase);
+        if (mUrl.Success) {
+            subdomain = mUrl.Groups[1].Value.ToLowerInvariant();
+            code = mUrl.Groups[2].Value;
+            return true;
+        }
+        var mRel = Regex.Match(s, @"reports/([A-Za-z0-9]+)", RegexOptions.IgnoreCase);
+        if (mRel.Success) {
+            code = mRel.Groups[1].Value;
+            return true;
+        }
+        var mBare = Regex.Match(s, @"^[A-Za-z0-9]{8,24}$");
+        if (mBare.Success) {
+            code = s;
+            return true;
+        }
+        return false;
+    }
+
+    private static Dictionary<string, object> DeserializeDict(string json) {
+        var jss = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 };
+        return jss.DeserializeObject(json) as Dictionary<string, object>;
+    }
+
+    private static string GetStr(Dictionary<string, object> d, string key, string def = "") {
+        object v;
+        if (d != null && d.TryGetValue(key, out v) && v != null) return v.ToString();
+        return def;
+    }
+
+    private static long GetLong(Dictionary<string, object> d, string key, long def = 0) {
+        object v;
+        if (d != null && d.TryGetValue(key, out v) && v != null) {
+            if (v is int) return (int)v;
+            if (v is long) return (long)v;
+            if (v is double) return (long)(double)v;
+            if (v is decimal) return (long)(decimal)v;
+            long p;
+            if (long.TryParse(v.ToString(), out p)) return p;
+        }
+        return def;
+    }
+
+    private static bool GetBool(Dictionary<string, object> d, string key, bool def = false) {
+        object v;
+        if (d != null && d.TryGetValue(key, out v) && v is bool) return (bool)v;
+        return def;
+    }
+
+    private static string GetAccessToken(string clientId, string clientSecret) {
+        ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
+        var req = (HttpWebRequest)WebRequest.Create("https://www.warcraftlogs.com/oauth/token");
+        req.Method = "POST";
+        req.ContentType = "application/x-www-form-urlencoded";
+        req.UserAgent = "WowForeverRaidAudit/" + AppUpdater.AppVersion;
+        string basic = Convert.ToBase64String(Encoding.ASCII.GetBytes(clientId.Trim() + ":" + clientSecret.Trim()));
+        req.Headers.Add("Authorization", "Basic " + basic);
+        byte[] body = Encoding.ASCII.GetBytes("grant_type=client_credentials");
+        req.ContentLength = body.Length;
+        using (var rs = req.GetRequestStream()) rs.Write(body, 0, body.Length);
+        try {
+            using (var resp = (HttpWebResponse)req.GetResponse())
+            using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8)) {
+                var dict = DeserializeDict(sr.ReadToEnd());
+                string tok = GetStr(dict, "access_token");
+                if (string.IsNullOrEmpty(tok)) throw new Exception("No access_token returned by WarcraftLogs OAuth.");
+                return tok;
+            }
+        } catch (WebException wex) {
+            string errTxt = wex.Message;
+            try {
+                if (wex.Response != null) using (var sr = new StreamReader(wex.Response.GetResponseStream())) errTxt = sr.ReadToEnd();
+            } catch { }
+            throw new Exception("WarcraftLogs authentication failed (check Client ID & Secret): " + errTxt);
+        }
+    }
+
+    private static Dictionary<string, object> GraphQl(string subdomain, string token, string query) {
+        ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
+        string url = "https://" + subdomain + ".warcraftlogs.com/api/v2/client";
+        var jss = new JavaScriptSerializer { MaxJsonLength = 64 * 1024 * 1024 };
+        string payload = jss.Serialize(new Dictionary<string, object> { { "query", query } });
+        byte[] bytes = Encoding.UTF8.GetBytes(payload);
+
+        var req = (HttpWebRequest)WebRequest.Create(url);
+        req.Method = "POST";
+        req.ContentType = "application/json";
+        req.UserAgent = "WowForeverRaidAudit/" + AppUpdater.AppVersion;
+        req.Headers.Add("Authorization", "Bearer " + token);
+        req.ContentLength = bytes.Length;
+        using (var rs = req.GetRequestStream()) rs.Write(bytes, 0, bytes.Length);
+        try {
+            using (var resp = (HttpWebResponse)req.GetResponse())
+            using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8)) {
+                var root = DeserializeDict(sr.ReadToEnd());
+                object errs;
+                if (root != null && root.TryGetValue("errors", out errs) && errs is object[] && ((object[])errs).Length > 0) {
+                    var e0 = ((object[])errs)[0] as Dictionary<string, object>;
+                    throw new Exception("WCL GraphQL error: " + GetStr(e0, "message", "Unknown API error"));
+                }
+                return root;
+            }
+        } catch (WebException wex) {
+            string errTxt = wex.Message;
+            try {
+                if (wex.Response != null) using (var sr = new StreamReader(wex.Response.GetResponseStream())) errTxt = sr.ReadToEnd();
+            } catch { }
+            throw new Exception("WCL API request failed (" + url + "): " + errTxt);
+        }
+    }
+
+    private static List<Dictionary<string, object>> FetchEventsPaged(string subdomain, string token, string code, string dataType, string extraArgs, long startMs, long endMs, Action<string> onProgress, string label) {
+        var all = new List<Dictionary<string, object>>();
+        long cur = startMs;
+        int page = 0;
+        while (cur < endMs && page < 60) {
+            page++;
+            if (onProgress != null) onProgress(string.Format("Fetching {0} (page {1}, {2:N0} events)...", label, page, all.Count));
+            string q = string.Format(
+                "query {{ reportData {{ report(code: \"{0}\") {{ events(dataType: {1}, startTime: {2}, endTime: {3}, limit: 10000{4}) {{ data nextPageTimestamp }} }} }} }}",
+                code, dataType, cur, endMs, extraArgs);
+            var root = GraphQl(subdomain, token, q);
+            var data = root["data"] as Dictionary<string, object>;
+            var rData = data != null ? data["reportData"] as Dictionary<string, object> : null;
+            var rep = rData != null ? rData["report"] as Dictionary<string, object> : null;
+            var evs = rep != null ? rep["events"] as Dictionary<string, object> : null;
+            if (evs == null) break;
+
+            var arr = evs["data"] as object[];
+            if (arr != null) {
+                foreach (var item in arr) {
+                    var d = item as Dictionary<string, object>;
+                    if (d != null) all.Add(d);
+                }
+            }
+            long nextTs = GetLong(evs, "nextPageTimestamp", -1);
+            if (nextTs <= cur || nextTs < 0) break;
+            cur = nextTs;
+        }
+        return all;
+    }
+
+    private static string FormatLogTs(long epochMs) {
+        var epoch = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        DateTime local = epoch.AddMilliseconds(epochMs).ToLocalTime();
+        int offH = (int)TimeZoneInfo.Local.GetUtcOffset(local).TotalHours;
+        string tz = offH >= 0 ? ("+" + offH) : offH.ToString();
+        return local.ToString("M/d/yyyy HH:mm:ss.fff", System.Globalization.CultureInfo.InvariantCulture) + tz;
+    }
+
+    private static string CleanCsv(string s) {
+        return string.IsNullOrEmpty(s) ? "" : s.Replace("\"", "").Replace("\r", "").Replace("\n", " ");
+    }
+
+    private class SynthLine {
+        public long TsMs;
+        public int Priority;
+        public string Line;
+    }
+
+    public static string ImportToLocalLog(string urlOrCode, string fallbackSubdomain, string clientId, string clientSecret, Action<string> onProgress) {
+        string subdomain, code;
+        if (!ParseReportInput(urlOrCode, fallbackSubdomain, out subdomain, out code))
+            throw new Exception("Could not recognize WarcraftLogs report URL or code.");
+        if (string.IsNullOrEmpty(clientId) || string.IsNullOrEmpty(clientSecret))
+            throw new Exception("WarcraftLogs Client ID and Client Secret are required (free at warcraftlogs.com/api/clients).");
+
+        if (onProgress != null) onProgress("Authenticating with WarcraftLogs OAuth2...");
+        string token = GetAccessToken(clientId, clientSecret);
+
+        if (onProgress != null) onProgress("Loading report metadata & boss fights (" + subdomain + ".warcraftlogs.com)...");
+        string metaQ = string.Format(
+            "query {{ reportData {{ report(code: \"{0}\") {{ code title startTime endTime zone {{ name }} fights(killType: All) {{ id encounterID name kill startTime endTime gameZone {{ id name }} }} masterData {{ actors(type: \"Player\") {{ id name subType server }} abilities {{ gameID name }} }} }} }} }}",
+            code);
+        var metaRoot = GraphQl(subdomain, token, metaQ);
+        var mData = metaRoot["data"] as Dictionary<string, object>;
+        var mRepData = mData != null ? mData["reportData"] as Dictionary<string, object> : null;
+        var rep = mRepData != null ? mRepData["report"] as Dictionary<string, object> : null;
+        if (rep == null) throw new Exception("Report '" + code + "' not found on " + subdomain + ".warcraftlogs.com (check the subdomain or report visibility).");
+
+        long repStartMs = GetLong(rep, "startTime", 0);
+        long repEndMs = GetLong(rep, "endTime", 0);
+        long relEndMs = Math.Max(1000, repEndMs - repStartMs);
+        var zoneObj = rep["zone"] as Dictionary<string, object>;
+        string defaultZone = GetStr(zoneObj, "name", "WCL Raid");
+
+        // Build actor and ability lookup maps
+        var actorGuid = new Dictionary<long, string>();
+        var actorName = new Dictionary<long, string>();
+        var actorClass = new Dictionary<long, string>();
+        var abilityName = new Dictionary<long, string>();
+        var master = rep["masterData"] as Dictionary<string, object>;
+        if (master != null) {
+            var acts = master["actors"] as object[];
+            if (acts != null) {
+                foreach (var aObj in acts) {
+                    var a = aObj as Dictionary<string, object>;
+                    if (a == null) continue;
+                    long aid = GetLong(a, "id", 0);
+                    string nm = GetStr(a, "name", "Player" + aid);
+                    string srv = GetStr(a, "server", "WCL");
+                    actorGuid[aid] = "Player-WCL-" + aid.ToString("X8");
+                    actorName[aid] = nm + (string.IsNullOrEmpty(srv) ? "" : ("-" + srv.Replace(" ", "")));
+                    actorClass[aid] = GetStr(a, "subType", "Unknown");
+                }
+            }
+            var abils = master["abilities"] as object[];
+            if (abils != null) {
+                foreach (var abObj in abils) {
+                    var ab = abObj as Dictionary<string, object>;
+                    if (ab == null) continue;
+                    long gid = GetLong(ab, "gameID", 0);
+                    if (gid > 0) abilityName[gid] = GetStr(ab, "name", "Spell #" + gid);
+                }
+            }
+        }
+
+        // Collect boss encounters (encounterID > 0)
+        var bossFights = new List<Dictionary<string, object>>();
+        var fightsArr = rep["fights"] as object[];
+        if (fightsArr != null) {
+            foreach (var fObj in fightsArr) {
+                var f = fObj as Dictionary<string, object>;
+                if (f != null && GetLong(f, "encounterID", 0) > 0) bossFights.Add(f);
+            }
+        }
+        if (bossFights.Count == 0)
+            throw new Exception("Report '" + code + "' contains 0 boss encounters.");
+
+        // Pull CombatantInfo, Casts, Buffs, Deaths, and Hunter Auto-Shots (ability 75)
+        var ciEvents = FetchEventsPaged(subdomain, token, code, "CombatantInfo", "", 0, relEndMs, onProgress, "Gear & Buff Snapshots");
+        var castEvents = FetchEventsPaged(subdomain, token, code, "Casts", ", hostilityType: Friendlies", 0, relEndMs, onProgress, "Friendly Casts");
+        var buffEvents = FetchEventsPaged(subdomain, token, code, "Buffs", ", hostilityType: Friendlies, filterExpression: \"type='applybuff' or type='refreshbuff'\"", 0, relEndMs, onProgress, "Friendly Buffs");
+        var deathEvents = FetchEventsPaged(subdomain, token, code, "Deaths", ", hostilityType: Friendlies", 0, relEndMs, onProgress, "Deaths");
+        var autoShotEvents = FetchEventsPaged(subdomain, token, code, "DamageDone", ", hostilityType: Friendlies, abilityID: 75", 0, relEndMs, onProgress, "Hunter Auto-Shots");
+
+        if (onProgress != null) onProgress("Synthesizing local WoW combat log...");
+        var synth = new List<SynthLine>(ciEvents.Count + castEvents.Count + buffEvents.Count + deathEvents.Count + autoShotEvents.Count + bossFights.Count * 3 + 10);
+
+        // Emit initial ZONE_CHANGE at t=0
+        synth.Add(new SynthLine { TsMs = repStartMs, Priority = 0, Line = string.Format("{0}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,1.60.1,PROJECT_ID,18", FormatLogTs(repStartMs)) });
+        synth.Add(new SynthLine { TsMs = repStartMs, Priority = 1, Line = string.Format("{0}  ZONE_CHANGE,0,\"{1}\",0", FormatLogTs(repStartMs), CleanCsv(defaultZone)) });
+
+        // Emit ENCOUNTER_START / ENCOUNTER_END & zone updates for each boss fight
+        string lastZone = defaultZone;
+        foreach (var f in bossFights) {
+            long encId = GetLong(f, "encounterID", 0);
+            string encNm = CleanCsv(GetStr(f, "name", "Boss"));
+            bool kill = GetBool(f, "kill", false);
+            long fStart = repStartMs + GetLong(f, "startTime", 0);
+            long fEnd = repStartMs + GetLong(f, "endTime", 0);
+            long durMs = Math.Max(1000, fEnd - fStart);
+            var gz = f["gameZone"] as Dictionary<string, object>;
+            string gzName = gz != null ? CleanCsv(GetStr(gz, "name", defaultZone)) : defaultZone;
+            long gzId = gz != null ? GetLong(gz, "id", 0) : 0;
+            if (!string.IsNullOrEmpty(gzName) && gzName != lastZone) {
+                synth.Add(new SynthLine { TsMs = Math.Max(repStartMs, fStart - 500), Priority = 1, Line = string.Format("{0}  ZONE_CHANGE,{1},\"{2}\",0", FormatLogTs(Math.Max(repStartMs, fStart - 500)), gzId, gzName) });
+                lastZone = gzName;
+            }
+            synth.Add(new SynthLine { TsMs = fStart, Priority = 2, Line = string.Format("{0}  ENCOUNTER_START,{1},\"{2}\",0,20,{3}", FormatLogTs(fStart), encId, encNm, gzId) });
+            synth.Add(new SynthLine { TsMs = fEnd, Priority = 9, Line = string.Format("{0}  ENCOUNTER_END,{1},\"{2}\",0,20,{3},{4}", FormatLogTs(fEnd), encId, encNm, kill ? 1 : 0, durMs) });
+        }
+
+        // Emit COMBATANT_INFO lines matching exact WoW Forever 1.60.1 bracket format!
+        foreach (var ev in ciEvents) {
+            long sid = GetLong(ev, "sourceID", 0);
+            if (!actorGuid.ContainsKey(sid)) continue;
+            long ts = repStartMs + GetLong(ev, "timestamp", 0);
+            string g = actorGuid[sid];
+
+            // Build 19-slot gear array: (itemId,ilvl,(permEnch,tempEnch),(),())
+            var slotItems = new string[19];
+            for (int i = 0; i < 19; i++) slotItems[i] = "(0,0,(),(),())";
+            var gearArr = ev["gear"] as object[];
+            if (gearArr != null) {
+                for (int idx = 0; idx < gearArr.Length; idx++) {
+                    var gi = gearArr[idx] as Dictionary<string, object>;
+                    if (gi == null) continue;
+                    int slot = (int)GetLong(gi, "slot", idx);
+                    if (slot < 0 || slot >= 19) continue;
+                    long iid = GetLong(gi, "id", 0);
+                    long ilvl = GetLong(gi, "itemLevel", 0);
+                    long perm = GetLong(gi, "permanentEnchant", 0);
+                    long temp = GetLong(gi, "temporaryEnchant", 0);
+                    string enchPart = (perm > 0 || temp > 0) ? (perm + "," + temp) : "";
+                    slotItems[slot] = string.Format("({0},{1},({2}),(),())", iid, ilvl, enchPart);
+                }
+            }
+
+            // Build 3-tuple aura array: [sourceGUID,spellId,stacks,...]
+            var auraTokens = new List<string>();
+            var auraArr = ev["auras"] as object[];
+            if (auraArr != null) {
+                foreach (var aObj in auraArr) {
+                    var ao = aObj as Dictionary<string, object>;
+                    if (ao == null) continue;
+                    long aid = GetLong(ao, "ability", 0);
+                    if (aid <= 0) aid = GetLong(ao, "abilityGameID", 0);
+                    if (aid <= 0) continue;
+                    long srcId = GetLong(ao, "source", sid);
+                    string srcG = actorGuid.ContainsKey(srcId) ? actorGuid[srcId] : g;
+                    long stks = GetLong(ao, "stacks", 1);
+                    auraTokens.Add(srcG);
+                    auraTokens.Add(aid.ToString());
+                    auraTokens.Add(stks.ToString());
+                }
+            }
+
+            string ciLine = string.Format("{0}  COMBATANT_INFO,{1},0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,(0,0,0),[0,0,0],[{2}],[{3}]",
+                FormatLogTs(ts), g, string.Join(",", slotItems), string.Join(",", auraTokens));
+            synth.Add(new SynthLine { TsMs = ts, Priority = 3, Line = ciLine });
+        }
+
+        // Emit SPELL_CAST_SUCCESS lines
+        foreach (var ev in castEvents) {
+            if (GetStr(ev, "type") != "cast") continue;
+            long src = GetLong(ev, "sourceID", 0);
+            if (!actorGuid.ContainsKey(src)) continue;
+            long abId = GetLong(ev, "abilityGameID", 0);
+            if (abId <= 0) continue;
+            long dst = GetLong(ev, "targetID", src);
+            string dstG = actorGuid.ContainsKey(dst) ? actorGuid[dst] : "0000000000000000";
+            string dstN = actorName.ContainsKey(dst) ? actorName[dst] : "nil";
+            string abNm = abilityName.ContainsKey(abId) ? CleanCsv(abilityName[abId]) : ("Spell #" + abId);
+            long ts = repStartMs + GetLong(ev, "timestamp", 0);
+            synth.Add(new SynthLine {
+                TsMs = ts, Priority = 5,
+                Line = string.Format("{0}  SPELL_CAST_SUCCESS,{1},\"{2}\",0x514,0x80000000,{3},\"{4}\",0x514,0x80000000,{5},\"{6}\",0x1",
+                    FormatLogTs(ts), actorGuid[src], CleanCsv(actorName[src]), dstG, CleanCsv(dstN), abId, abNm)
+            });
+        }
+
+        // Emit SPELL_AURA_APPLIED / REFRESH lines (for Jujus & Natural Flasks)
+        foreach (var ev in buffEvents) {
+            string tp = GetStr(ev, "type");
+            if (tp != "applybuff" && tp != "refreshbuff") continue;
+            long dst = GetLong(ev, "targetID", 0);
+            if (!actorGuid.ContainsKey(dst)) continue;
+            long src = GetLong(ev, "sourceID", dst);
+            string srcG = actorGuid.ContainsKey(src) ? actorGuid[src] : actorGuid[dst];
+            string srcN = actorName.ContainsKey(src) ? actorName[src] : actorName[dst];
+            long abId = GetLong(ev, "abilityGameID", 0);
+            if (abId <= 0) continue;
+            string abNm = abilityName.ContainsKey(abId) ? CleanCsv(abilityName[abId]) : ("Spell #" + abId);
+            long ts = repStartMs + GetLong(ev, "timestamp", 0);
+            string evNm = tp == "refreshbuff" ? "SPELL_AURA_REFRESH" : "SPELL_AURA_APPLIED";
+            synth.Add(new SynthLine {
+                TsMs = ts, Priority = 4,
+                Line = string.Format("{0}  {1},{2},\"{3}\",0x514,0x80000000,{4},\"{5}\",0x514,0x80000000,{6},\"{7}\",0x1,BUFF",
+                    FormatLogTs(ts), evNm, srcG, CleanCsv(srcN), actorGuid[dst], CleanCsv(actorName[dst]), abId, abNm)
+            });
+        }
+
+        // Emit UNIT_DIED lines
+        foreach (var ev in deathEvents) {
+            long dst = GetLong(ev, "targetID", 0);
+            if (!actorGuid.ContainsKey(dst)) continue;
+            long ts = repStartMs + GetLong(ev, "timestamp", 0);
+            synth.Add(new SynthLine {
+                TsMs = ts, Priority = 6,
+                Line = string.Format("{0}  UNIT_DIED,0000000000000000,nil,0x80000000,0x80000000,{1},\"{2}\",0x514,0x80000000,0",
+                    FormatLogTs(ts), actorGuid[dst], CleanCsv(actorName[dst]))
+            });
+        }
+
+        // Emit RANGE_DAMAGE lines for Hunter Auto-Shots (ability 75)
+        foreach (var ev in autoShotEvents) {
+            long src = GetLong(ev, "sourceID", 0);
+            if (!actorGuid.ContainsKey(src)) continue;
+            long ts = repStartMs + GetLong(ev, "timestamp", 0);
+            synth.Add(new SynthLine {
+                TsMs = ts, Priority = 5,
+                Line = string.Format("{0}  RANGE_DAMAGE,{1},\"{2}\",0x514,0x80000000,Creature-0-0-0-0-0-0,\"Boss\",0x10a48,0x80000000,75,\"Auto Shot\",0x1",
+                    FormatLogTs(ts), actorGuid[src], CleanCsv(actorName[src]))
+            });
+        }
+
+        // Sort chronologically and write local WoWCombatLog file in wcl_imports/
+        synth.Sort((a, b) => {
+            int c = a.TsMs.CompareTo(b.TsMs);
+            return c != 0 ? c : a.Priority.CompareTo(b.Priority);
+        });
+
+        Directory.CreateDirectory(ImportsDir);
+        var epoch0 = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        DateTime localStart = epoch0.AddMilliseconds(repStartMs).ToLocalTime();
+        string fileName = string.Format("WoWCombatLog-{0}_WCL_{1}.txt", localStart.ToString("MMddyy_HHmmss"), code);
+        string outPath = Path.Combine(ImportsDir, fileName);
+        using (var sw = new StreamWriter(outPath, false, new UTF8Encoding(false))) {
+            foreach (var sl in synth) sw.WriteLine(sl.Line);
+        }
+        return outPath;
+    }
+}
+
+public class WclImportDialog : Form {
+    public string ImportedLogPath { get; private set; }
+    private TextBox txtUrl, txtClientId, txtClientSecret;
+    private ComboBox cbSubdomain;
+    private Button btnImport, btnCancel;
+    private Label lblProg;
+
+    public WclImportDialog() {
+        Text = "Import Raid Log from WarcraftLogs";
+        Size = new Size(560, 340);
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false;
+        MinimizeBox = false;
+        StartPosition = FormStartPosition.CenterParent;
+        BackColor = Color.FromArgb(20, 23, 31);
+        ForeColor = Color.FromArgb(238, 241, 248);
+        Font = new Font("Segoe UI", 9.5f);
+
+        Color gold = Color.FromArgb(244, 198, 78);
+        Color muted = Color.FromArgb(152, 162, 182);
+        Color inp = Color.FromArgb(36, 42, 56);
+
+        var topBar = new Panel { Dock = DockStyle.Top, Height = 3, BackColor = gold };
+        var lblHdr = new Label { Text = "IMPORT FROM WARCRAFTLOGS (v2 API)", Left = 18, Top = 14, AutoSize = true, ForeColor = gold, Font = new Font("Segoe UI", 10.5f, FontStyle.Bold), UseMnemonic = false };
+        var lblDesc = new Label { Text = "Paste any WarcraftLogs report URL or report code to pull fights, gear, enchants, casts & deaths.", Left = 18, Top = 38, Width = 510, Height = 20, ForeColor = muted, Font = new Font("Segoe UI", 8.5f), UseMnemonic = false };
+
+        var l1 = new Label { Text = "Report URL or Code:", Left = 18, Top = 70, AutoSize = true, ForeColor = muted, Font = new Font("Segoe UI", 9f, FontStyle.Bold) };
+        txtUrl = new TextBox { Left = 18, Top = 90, Width = 390, BackColor = inp, ForeColor = ForeColor, BorderStyle = BorderStyle.FixedSingle };
+        cbSubdomain = new ComboBox { Left = 416, Top = 89, Width = 112, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = inp, ForeColor = ForeColor, FlatStyle = FlatStyle.Flat };
+        cbSubdomain.Items.AddRange(new object[] { "forever", "fresh", "vanilla", "classic", "sod", "www" });
+        cbSubdomain.SelectedIndex = 0;
+
+        var l2 = new Label { Text = "WCL API Client ID (saved locally, one-time setup):", Left = 18, Top = 126, AutoSize = true, ForeColor = muted, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold) };
+        var lnkApi = new LinkLabel { Text = "Get Free API Key (30 sec)", Left = 376, Top = 126, AutoSize = true, LinkColor = Color.FromArgb(105, 204, 240), ActiveLinkColor = gold, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold) };
+        lnkApi.LinkClicked += (s, e) => { try { Process.Start("https://www.warcraftlogs.com/api/clients/"); } catch { } };
+        txtClientId = new TextBox { Left = 18, Top = 146, Width = 510, BackColor = inp, ForeColor = ForeColor, BorderStyle = BorderStyle.FixedSingle };
+
+        var l3 = new Label { Text = "WCL API Client Secret:", Left = 18, Top = 178, AutoSize = true, ForeColor = muted, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold) };
+        txtClientSecret = new TextBox { Left = 18, Top = 198, Width = 510, BackColor = inp, ForeColor = ForeColor, BorderStyle = BorderStyle.FixedSingle, UseSystemPasswordChar = true };
+
+        lblProg = new Label { Text = "Credentials stay in local wcl_config.ini (never shared).", Left = 18, Top = 230, Width = 510, Height = 20, ForeColor = muted, Font = new Font("Segoe UI", 8.5f), AutoEllipsis = true, UseMnemonic = false };
+
+        btnImport = new Button { Text = "Import & Run Audit", Left = 278, Top = 258, Width = 156, Height = 34, FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(34, 146, 98), ForeColor = Color.White, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold), Cursor = Cursors.Hand };
+        btnImport.FlatAppearance.BorderColor = Color.FromArgb(52, 184, 126);
+        btnImport.Click += async (s, e) => await DoImportAsync();
+
+        btnCancel = new Button { Text = "Cancel", Left = 442, Top = 258, Width = 86, Height = 34, FlatStyle = FlatStyle.Flat, BackColor = inp, ForeColor = ForeColor, Cursor = Cursors.Hand };
+        btnCancel.FlatAppearance.BorderColor = Color.FromArgb(62, 70, 90);
+        btnCancel.Click += (s, e) => { DialogResult = DialogResult.Cancel; Close(); };
+
+        Controls.AddRange(new Control[] { topBar, lblHdr, lblDesc, l1, txtUrl, cbSubdomain, l2, lnkApi, txtClientId, l3, txtClientSecret, lblProg, btnImport, btnCancel });
+
+        string cid, csec, csub;
+        WarcraftLogsImporter.LoadCredentials(out cid, out csec, out csub);
+        txtClientId.Text = cid;
+        txtClientSecret.Text = csec;
+        int si = cbSubdomain.Items.IndexOf(csub);
+        if (si >= 0) cbSubdomain.SelectedIndex = si;
+    }
+
+    private async Task DoImportAsync() {
+        string url = txtUrl.Text.Trim();
+        string cid = txtClientId.Text.Trim();
+        string csec = txtClientSecret.Text.Trim();
+        string sub = cbSubdomain.SelectedItem != null ? cbSubdomain.SelectedItem.ToString() : "forever";
+        if (string.IsNullOrEmpty(url)) { MessageBox.Show(this, "Paste a WarcraftLogs report URL or report code first.", "Missing Report"); return; }
+        if (string.IsNullOrEmpty(cid) || string.IsNullOrEmpty(csec)) {
+            MessageBox.Show(this, "Enter your free WarcraftLogs API Client ID and Secret.\nClick 'Get Free API Key (30 sec)' to create one in your WCL account settings.", "WCL API Key Required");
+            return;
+        }
+        WarcraftLogsImporter.SaveCredentials(cid, csec, sub);
+        btnImport.Enabled = false;
+        btnCancel.Enabled = false;
+        lblProg.ForeColor = Color.FromArgb(105, 204, 240);
+        try {
+            string path = await Task.Run(() => WarcraftLogsImporter.ImportToLocalLog(url, sub, cid, csec, msg => {
+                try { Invoke(new Action(() => lblProg.Text = msg)); } catch { }
+            }));
+            ImportedLogPath = path;
+            DialogResult = DialogResult.OK;
+            Close();
+        } catch (Exception ex) {
+            lblProg.ForeColor = Color.FromArgb(245, 102, 102);
+            lblProg.Text = "Import failed — see error details.";
+            MessageBox.Show(this, ex.Message, "WarcraftLogs Import Error", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            btnImport.Enabled = true;
+            btnCancel.Enabled = true;
+        }
+    }
+}
+
 public class LogFileOption {
     public string FullPath;
     public string Display;
@@ -2773,15 +3296,22 @@ public class LogFileOption {
             var fi = new FileInfo(path);
             double mb = fi.Length / (1024.0 * 1024.0);
             string sz = mb >= 1.0 ? string.Format("{0:0.0} MB", mb) : string.Format("{0:0} KB", fi.Length / 1024.0);
-            // Parse WoWCombatLog-MMDDYY_HHMMSS.txt into human-friendly date/time
-            var m = Regex.Match(fi.Name, @"WoWCombatLog-(\d{2})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})", RegexOptions.IgnoreCase);
-            if (m.Success) {
-                int mo = int.Parse(m.Groups[1].Value), dy = int.Parse(m.Groups[2].Value), yr = 2000 + int.Parse(m.Groups[3].Value);
-                int hr = int.Parse(m.Groups[4].Value), mn = int.Parse(m.Groups[5].Value), sc = int.Parse(m.Groups[6].Value);
+            var mWcl = Regex.Match(fi.Name, @"WoWCombatLog-(\d{2})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})_WCL_([A-Za-z0-9]+)", RegexOptions.IgnoreCase);
+            if (mWcl.Success) {
+                int mo = int.Parse(mWcl.Groups[1].Value), dy = int.Parse(mWcl.Groups[2].Value), yr = 2000 + int.Parse(mWcl.Groups[3].Value);
+                int hr = int.Parse(mWcl.Groups[4].Value), mn = int.Parse(mWcl.Groups[5].Value), sc = int.Parse(mWcl.Groups[6].Value);
                 var dt = new DateTime(yr, mo, dy, hr, mn, sc);
-                disp = string.Format("{0}  •  {1}   ({2})", dt.ToString("ddd, MMM d, yyyy"), dt.ToString("h:mm tt"), sz);
+                disp = string.Format("[WCL] {0}  •  {1}  ({2})", dt.ToString("ddd, MMM d, yyyy"), dt.ToString("h:mm tt"), mWcl.Groups[7].Value);
             } else {
-                disp = string.Format("{0}  •  {1}   ({2})", fi.LastWriteTime.ToString("ddd, MMM d, yyyy"), fi.Name, sz);
+                var m = Regex.Match(fi.Name, @"WoWCombatLog-(\d{2})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})", RegexOptions.IgnoreCase);
+                if (m.Success) {
+                    int mo = int.Parse(m.Groups[1].Value), dy = int.Parse(m.Groups[2].Value), yr = 2000 + int.Parse(m.Groups[3].Value);
+                    int hr = int.Parse(m.Groups[4].Value), mn = int.Parse(m.Groups[5].Value), sc = int.Parse(m.Groups[6].Value);
+                    var dt = new DateTime(yr, mo, dy, hr, mn, sc);
+                    disp = string.Format("{0}  •  {1}   ({2})", dt.ToString("ddd, MMM d, yyyy"), dt.ToString("h:mm tt"), sz);
+                } else {
+                    disp = string.Format("{0}  •  {1}   ({2})", fi.LastWriteTime.ToString("ddd, MMM d, yyyy"), fi.Name, sz);
+                }
             }
         } catch { }
         return new LogFileOption { FullPath = path, Display = disp };
@@ -2799,7 +3329,7 @@ public class MainForm : Form {
     private ComboBox cbLog, cbZone, cbAmmo, cbPriceDay;
     private string auctionatorPath = "";
     private CheckBox chkAnon, chkDemonic, chkHideAmmo;
-    private Button btnBrowseLog, btnBrowseAuc, btnRun, btnLiveWatch, btnInstallAddon, btnCopyMd, btnExportCsv, btnSyncDb, btnCheckUpdate;
+    private Button btnBrowseLog, btnImportWcl, btnBrowseAuc, btnRun, btnLiveWatch, btnInstallAddon, btnCopyMd, btnExportCsv, btnSyncDb, btnCheckUpdate;
     private Button btnTabSpend, btnTabHygiene, btnTabBosses;
     private int activeTabIdx = 0;
     private DoubleBufferedPanel kpiPanel;
@@ -2939,10 +3469,10 @@ public class MainForm : Form {
         var top = new Panel { Dock = DockStyle.Top, Width = cw, Height = 92, BackColor = PanelDark };
         var topBorder = new Panel { Dock = DockStyle.Bottom, Height = 1, BackColor = Color.FromArgb(40, 46, 62) };
 
-        // Row 1: Friendly Raid Log Picker + Raid Zone + Pricing + Compact Auctionator File Picker
+        // Row 1: Friendly Raid Log Picker + Browse + Import WCL + Raid Zone + Pricing + Compact Auctionator File Picker
         AddLabel(top, "Raid Log:", 16, 15);
-        cbLog = new ComboBox { Left = 82, Top = 11, Width = 370, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = InputDark, ForeColor = TextLight, FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI", 9.5f) };
-        btnBrowseLog = MakeBtn("Browse...", 458, 10, 74, 26);
+        cbLog = new ComboBox { Left = 82, Top = 11, Width = 315, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = InputDark, ForeColor = TextLight, FlatStyle = FlatStyle.Flat, Font = new Font("Segoe UI", 9.5f) };
+        btnBrowseLog = MakeBtn("Browse...", 403, 10, 72, 26);
         btnBrowseLog.Font = new Font("Segoe UI", 8.5f);
         btnBrowseLog.Click += (s, e) => {
             using (var dlg = new OpenFileDialog { Filter = "Combat Logs (*.txt)|*.txt|All Files|*.*" }) {
@@ -2950,17 +3480,32 @@ public class MainForm : Form {
             }
         };
 
-        AddLabel(top, "Zone:", 548, 15);
-        cbZone = new ComboBox { Left = 590, Top = 11, Width = 148, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = InputDark, ForeColor = TextLight, FlatStyle = FlatStyle.Flat };
+        btnImportWcl = MakeBtn("Import WCL", 481, 10, 92, 26);
+        btnImportWcl.BackColor = Color.FromArgb(40, 82, 128);
+        btnImportWcl.FlatAppearance.BorderColor = Color.FromArgb(68, 128, 192);
+        btnImportWcl.Font = new Font("Segoe UI", 8.5f, FontStyle.Bold);
+        btnImportWcl.Click += async (s, e) => {
+            using (var dlg = new WclImportDialog()) {
+                if (dlg.ShowDialog(this) == DialogResult.OK && !string.IsNullOrEmpty(dlg.ImportedLogPath)) {
+                    SelectOrAddLogPath(dlg.ImportedLogPath);
+                    cbZone.SelectedIndex = 0; // All Raid Zones for WCL imports
+                    await RunAuditAsync();
+                }
+            }
+        };
+        tip.SetToolTip(btnImportWcl, "Import any raid log directly from WarcraftLogs (URL or report code)");
+
+        AddLabel(top, "Zone:", 586, 15);
+        cbZone = new ComboBox { Left = 628, Top = 11, Width = 142, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = InputDark, ForeColor = TextLight, FlatStyle = FlatStyle.Flat };
         cbZone.Items.AddRange(new object[] { "All Raid Zones", "Hyjal Summit", "The Barrow Deeps", "Onyxia's Lair" });
         cbZone.SelectedIndex = 0;
 
-        AddLabel(top, "Prices:", 752, 15);
-        cbPriceDay = new ComboBox { Left = 798, Top = 11, Width = 175, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = InputDark, ForeColor = TextLight, FlatStyle = FlatStyle.Flat };
+        AddLabel(top, "Prices:", 782, 15);
+        cbPriceDay = new ComboBox { Left = 828, Top = 11, Width = 166, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = InputDark, ForeColor = TextLight, FlatStyle = FlatStyle.Flat };
         cbPriceDay.Items.Add("Latest Live Scan");
         cbPriceDay.SelectedIndex = 0;
 
-        btnBrowseAuc = MakeBtn("AH Prices: Auto", 980, 10, 175, 26);
+        btnBrowseAuc = MakeBtn("AH Prices: Auto", 1002, 10, 174, 26);
         btnBrowseAuc.Font = new Font("Segoe UI", 8.5f);
         btnBrowseAuc.ForeColor = OkGreen;
         btnBrowseAuc.Click += (s, e) => {
@@ -3005,7 +3550,7 @@ public class MainForm : Form {
         chkDemonic = new CheckBox { Text = "Demonic = Dark Rune", Left = 896, Top = 55, Width = 158, ForeColor = TextLight, Checked = true, UseMnemonic = false };
         chkHideAmmo = new CheckBox { Text = "Hide arrow type", Left = 1060, Top = 55, Width = 120, ForeColor = TextMuted, Checked = true, UseMnemonic = false };
 
-        top.Controls.AddRange(new Control[] { cbLog, btnBrowseLog, cbZone, cbPriceDay, btnBrowseAuc, btnRun, btnLiveWatch, btnCopyMd, btnExportCsv, cbAmmo, chkAnon, chkDemonic, chkHideAmmo, topBorder });
+        top.Controls.AddRange(new Control[] { cbLog, btnBrowseLog, btnImportWcl, cbZone, cbPriceDay, btnBrowseAuc, btnRun, btnLiveWatch, btnCopyMd, btnExportCsv, cbAmmo, chkAnon, chkDemonic, chkHideAmmo, topBorder });
 
         // 3. Modern 4-Card KPI Summary Strip (Zone + Date & Duration, Guild Spend, Role Averages, Raid Hygiene)
         kpiPanel = new DoubleBufferedPanel { Dock = DockStyle.Top, Height = 86, BackColor = BgDark };
@@ -3297,15 +3842,18 @@ public class MainForm : Form {
 
     private void PopulateDefaults() {
         string root = LocalGameData.FindWowForeverRoot();
-        if (string.IsNullOrEmpty(root)) return;
-
-        string defaultLogs = Path.Combine(root, "Logs");
-        if (Directory.Exists(defaultLogs)) {
-            var files = new DirectoryInfo(defaultLogs).GetFiles("WoWCombatLog-*.txt")
-                .OrderByDescending(f => Math.Max(f.CreationTimeUtc.Ticks, f.LastWriteTimeUtc.Ticks)).ToList();
-            foreach (var f in files) cbLog.Items.Add(LogFileOption.FromPath(f.FullName));
-            if (files.Count > 0) cbLog.SelectedIndex = 0;
+        var allLogFiles = new List<FileInfo>();
+        if (Directory.Exists(WarcraftLogsImporter.ImportsDir)) {
+            allLogFiles.AddRange(new DirectoryInfo(WarcraftLogsImporter.ImportsDir).GetFiles("WoWCombatLog-*.txt"));
         }
+        if (!string.IsNullOrEmpty(root)) {
+            string defaultLogs = Path.Combine(root, "Logs");
+            if (Directory.Exists(defaultLogs)) allLogFiles.AddRange(new DirectoryInfo(defaultLogs).GetFiles("WoWCombatLog-*.txt"));
+        }
+        var sortedLogs = allLogFiles.OrderByDescending(f => Math.Max(f.CreationTimeUtc.Ticks, f.LastWriteTimeUtc.Ticks)).ToList();
+        foreach (var f in sortedLogs) cbLog.Items.Add(LogFileOption.FromPath(f.FullName));
+        if (sortedLogs.Count > 0) cbLog.SelectedIndex = 0;
+        if (string.IsNullOrEmpty(root)) return;
         string wtfAcc = Path.Combine(root, @"WTF\Account");
         if (Directory.Exists(wtfAcc)) {
             try {
