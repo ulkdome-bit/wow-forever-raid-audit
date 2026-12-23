@@ -3237,7 +3237,7 @@ public class WclImportDialog : Form {
 
         lblProg = new Label { Text = "Credentials stay in local wcl_config.ini (never shared).", Left = 18, Top = 230, Width = 510, Height = 20, ForeColor = muted, Font = new Font("Segoe UI", 8.5f), AutoEllipsis = true, UseMnemonic = false };
 
-        btnImport = new Button { Text = "Import & Run Audit", Left = 278, Top = 258, Width = 156, Height = 34, FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(34, 146, 98), ForeColor = Color.White, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold), Cursor = Cursors.Hand };
+        btnImport = new Button { Text = "Import & Run Audit", Left = 278, Top = 258, Width = 156, Height = 34, FlatStyle = FlatStyle.Flat, BackColor = Color.FromArgb(34, 146, 98), ForeColor = Color.White, Font = new Font("Segoe UI", 9.5f, FontStyle.Bold), Cursor = Cursors.Hand, UseMnemonic = false };
         btnImport.FlatAppearance.BorderColor = Color.FromArgb(52, 184, 126);
         btnImport.Click += async (s, e) => await DoImportAsync();
 
