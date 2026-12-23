@@ -1751,8 +1751,36 @@ public static class ReviewCardRenderer {
         return s.Substring(0, Math.Max(0, lo)) + ell;
     }
 
+    private static List<string> BuildIssueLines(RaiderResult r, List<GearSlotDetail> activeGear) {
+        var lines = new List<string>();
+        foreach (var gs in activeGear) {
+            if (gs.IsBad && !string.IsNullOrEmpty(gs.Notes)) {
+                lines.Add("Gear / Trinket [" + gs.SlotName + "]: " + gs.Notes);
+            }
+        }
+        if (r.UnflaskedPulls > 0) {
+            string encs = (r.UnflaskedEncounters != null && r.UnflaskedEncounters.Count > 0)
+                ? string.Join(", ", r.UnflaskedEncounters.Distinct())
+                : (r.UnflaskedPulls + " pull(s)");
+            lines.Add(string.Format("Missing Flask ({0}/{1} pulls): {2}", r.UnflaskedPulls, r.Pulls, encs));
+        }
+        if (!string.IsNullOrEmpty(r.MissingEnchants) && r.MissingEnchants != "None") {
+            lines.Add("Missing Main Spec Enchants: " + r.MissingEnchants + (r.MissingEnchants.Contains("*") ? "  (* = Head/Legs Arcanum)" : ""));
+        }
+        if (r.NoDefDeaths > 0) {
+            string encs = (r.NoDefDeathEncounters != null && r.NoDefDeathEncounters.Count > 0)
+                ? string.Join(", ", r.NoDefDeathEncounters.Distinct())
+                : (r.NoDefDeaths + " pull(s)");
+            lines.Add(string.Format("Early No-Defensive Death ({0}): {1} — died in first 3 deaths without Healthstone / Heal Pot / defensive CD", r.NoDefDeaths, encs));
+        }
+        if (r.TotalPotionsUsed == 0 && r.Pulls >= 3) {
+            lines.Add(string.Format("Zero Combat / Mana Potions used across {0} boss pulls", r.Pulls));
+        }
+        return lines;
+    }
+
     public static Bitmap Render(RaiderResult r, string zoneLabel, string pricingLabel, bool anon, bool showFlexGear) {
-        int W = 1040;
+        int W = 1120;
         int pad = 22;
         int headerH = 88;
         int kpiH = 74;
@@ -1761,6 +1789,27 @@ public static class ReviewCardRenderer {
 
         var activeGear = (showFlexGear && r.FlexPulls > 0) ? r.FlexGearSlots : r.GearSlots;
         var visibleGear = activeGear.Where(x => !(x.ItemId == 0 && x.SlotIndex >= 16)).ToList();
+        var issueLines = BuildIssueLines(r, activeGear);
+
+        // Measure wrapped height for the dedicated Flagged Issues box so NOTHING ever truncates!
+        int issueBoxH = 0;
+        var issueHeights = new List<int>();
+        if (issueLines.Count > 0) {
+            using (var tmpBmp = new Bitmap(10, 10))
+            using (var tmpG = Graphics.FromImage(tmpBmp))
+            using (var fMeasure = new Font("Segoe UI", 9.5f, FontStyle.Regular)) {
+                float textMaxW = W - pad * 2 - 44;
+                int sumH = 34; // header padding inside box
+                foreach (var ln in issueLines) {
+                    SizeF sz = tmpG.MeasureString("•  " + ln, fMeasure, (int)textMaxW);
+                    int lh = Math.Max(22, (int)Math.Ceiling(sz.Height) + 5);
+                    issueHeights.Add(lh);
+                    sumH += lh;
+                }
+                issueBoxH = sumH + 10;
+            }
+        }
+
         int consumeRows = Math.Max(1, r.Consumes.Count);
         int gearRows = Math.Max(1, visibleGear.Count);
 
@@ -1770,7 +1819,7 @@ public static class ReviewCardRenderer {
         int flexBoxH = (r.FlexPulls > 0) ? 72 : 0;
         int footerH = 34;
 
-        int H = 6 + pad + headerH + 14 + kpiH + 16 + bodyH + (flexBoxH > 0 ? 14 + flexBoxH : 0) + 12 + footerH;
+        int H = 6 + pad + headerH + 14 + kpiH + (issueBoxH > 0 ? 14 + issueBoxH : 0) + 16 + bodyH + (flexBoxH > 0 ? 14 + flexBoxH : 0) + 12 + footerH;
         var bmp = new Bitmap(W, H, PixelFormat.Format32bppArgb);
 
         using (var g = Graphics.FromImage(bmp)) {
@@ -1848,7 +1897,28 @@ public static class ReviewCardRenderer {
                 DrawKpi(g, new Rectangle(pad + (kpiW + gap) * 3, y, kpiW, kpiH), "BOSS DEATHS",
                     r.BossDeaths + " total", string.Format("{0} first death  •  {1} early no-def", r.FirstDeaths, r.NoDefDeaths), dthCol, fKpiLbl, fKpiVal, fKpiSub);
 
-                y += kpiH + 16;
+                y += kpiH + 14;
+
+                // 2b. Dedicated Untruncated Flagged Issues & Action Items Box (when any issues exist)
+                if (issueBoxH > 0) {
+                    var issRect = new Rectangle(pad, y, W - pad * 2, issueBoxH);
+                    bool severe = r.BadGearPulls > 0 || r.UnflaskedPulls > 0 || r.MissingEnchCount > 0;
+                    Color issBorder = severe ? RedBad : OrangeWarn;
+                    Color issFill = severe ? Color.FromArgb(44, 24, 28) : Color.FromArgb(44, 35, 22);
+                    FillRoundRect(g, issRect, 10, issFill, issBorder);
+                    using (var brIssHdr = new SolidBrush(issBorder)) {
+                        g.DrawString("FLAGGED ISSUES & DETAILS  (FULL BREAKDOWN)", fSmallB, brIssHdr, issRect.X + 16, issRect.Y + 10);
+                    }
+                    int iy = issRect.Y + 32;
+                    for (int i = 0; i < issueLines.Count; i++) {
+                        int lh = issueHeights[i];
+                        g.DrawString("•  " + issueLines[i], fRow, brText, new RectangleF(issRect.X + 18, iy, issRect.Width - 36, lh));
+                        iy += lh;
+                    }
+                    y += issueBoxH + 16;
+                } else {
+                    y += 2;
+                }
 
                 // 3. Two-Column Body (Left = Consumes, Right = Gear & Enchants)
                 int leftW = 418;
@@ -1935,7 +2005,8 @@ public static class ReviewCardRenderer {
                     Font rightFont = fRow;
 
                     if (gs.IsBad) {
-                        rightTxt = "FLAG: " + gs.Notes;
+                        string cleanNote = gs.Notes.Replace(" [Low iLvl ", " (iLvl ").Replace(" < 48]", ")").Replace(" [Undead-only trinket]", " (Undead-only)");
+                        rightTxt = "FLAG: " + cleanNote;
                         rightCol = RedBad;
                         rightFont = fRowBold;
                     } else if (gs.IsMissingCore) {
@@ -2011,7 +2082,7 @@ public class UpdateInfo {
 }
 
 public static class AppUpdater {
-    public const string AppVersion = "1.1.4";
+    public const string AppVersion = "1.1.5";
     public const string RepoSlug   = "ulkdome-bit/wow-forever-raid-audit";
     public const string Branch     = "main";
 

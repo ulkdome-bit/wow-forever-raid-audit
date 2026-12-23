@@ -1,7 +1,7 @@
 {
-  "version": "1.1.4",
-  "notes": "Hyjal 13/13 & Natural Flask Fixes: (1) Added missing Hyjal Summit sub-zones ('The Undergrove' and 'Pinnacle of the Dream' + MapID 2981 matching) so Gharalis, Kathris, and The Wild King are always counted, (2) Tracks zone-in Natural Flask SPELL_AURA_APPLIED right before ZONE_CHANGE so Flask of Natural Precision is detected and credited properly, (3) Whitelisted Seal/Rune of the Dawn on Undead Hyjal bosses (Kathris, Ancient of Decay, Time-Lost Battalion).",
-  "exe_url": "https://github.com/ulkdome-bit/wow-forever-raid-audit/releases/download/v1.1.4/WowForeverRaidAudit.exe",
+  "version": "1.1.5",
+  "notes": "Discord Review Card Clarity: Added a dedicated untruncated 'Flagged Issues & Details' callout box to generated Review Card PNGs that lists every bad gear/trinket swap (with boss names), unflasked pull, missing enchant, and early no-def death in full wrapped text, plus widened the gear/enchant column (+80px) so inline flags are clear at a glance.",
+  "exe_url": "https://github.com/ulkdome-bit/wow-forever-raid-audit/releases/download/v1.1.5/WowForeverRaidAudit.exe",
   "items_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_items.tsv",
   "enchants_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_enchants.tsv"
 }
