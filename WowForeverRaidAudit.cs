@@ -920,6 +920,17 @@ public static class AuditEngine {
         return DateTime.MinValue;
     }
 
+    private static string InferZoneFromEncounter(string encName) {
+        if (string.IsNullOrEmpty(encName)) return "";
+        string e = encName.ToLowerInvariant();
+        if (e.Contains("onyxia")) return "Onyxia's Lair";
+        if (e.Contains("stillwind") || e.Contains("council of thorns") || e.Contains("ala'ro") || e.Contains("time-lost") || e.Contains("sylvestris") || e.Contains("stormwraith"))
+            return "Hyjal Summit";
+        if (e.Contains("khalith") || e.Contains("amethrax") || e.Contains("tangleclaw") || e.Contains("umbrinoth"))
+            return "The Barrow Deeps";
+        return "";
+    }
+
     public static AuditSummary Run(string logPath, Dictionary<string, AuctionatorEntry> priceDb, string zoneMode, string ammoMode, bool hideAmmoName, bool demonicAsDark, int priceDay) {
         LocalGameData.UnresolvedItemIds.Clear();
         LocalGameData.EnsureLoaded(logPath);
@@ -978,8 +989,33 @@ public static class AuditEngine {
         var guidToName = new Dictionary<string, string>();
         var zonesSeen = new HashSet<string>();
 
+        // Pre-check: if /combatlog was started AFTER zoning into a raid (e.g. Auto-Log inside Onyxia/Hyjal),
+        // there is no ZONE_CHANGE header before the first ENCOUNTER_START. Detect that so Pull 1 is never skipped!
+        bool startInZone = false;
+        string inferredInitialZone = "";
+        using (var fs = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        using (var sr = new StreamReader(fs, Encoding.UTF8)) {
+            string line;
+            while ((line = sr.ReadLine()) != null) {
+                int sp = line.IndexOf("  "); if (sp < 0) continue;
+                string rest = line.Substring(sp + 2);
+                if (rest.StartsWith("ZONE_CHANGE,")) break;
+                if (rest.StartsWith("ENCOUNTER_START,")) {
+                    var f = SplitCsv(rest, 4);
+                    string encName = f.Count > 2 ? f[2] : "";
+                    inferredInitialZone = InferZoneFromEncounter(encName);
+                    if (zoneMode == "All" || (!string.IsNullOrEmpty(inferredInitialZone) && allowedZones.Contains(inferredInitialZone))) {
+                        startInZone = true;
+                        string zLabel = !string.IsNullOrEmpty(inferredInitialZone) ? inferredInitialZone : "Active Raid";
+                        if (zonesSeen.Add(zLabel)) summary.ZonesFound.Add(zLabel);
+                    }
+                    break;
+                }
+            }
+        }
+
         // Pass 1: Roster & Encounters
-        bool inZone = false;
+        bool inZone = startInZone;
         using (var fs = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
         using (var sr = new StreamReader(fs, Encoding.UTF8)) {
             string line;
@@ -1020,7 +1056,7 @@ public static class AuditEngine {
         }
 
         // Pass 2: Casts, Auras, Gear/Enchants/Trinkets, Unflasked pulls, Boss Deaths
-        inZone = false;
+        inZone = startInZone;
         bool inEncounter = false;
         string currentEnc = "";
         int encounterDeaths = 0;
@@ -1923,7 +1959,7 @@ public class UpdateInfo {
 }
 
 public static class AppUpdater {
-    public const string AppVersion = "1.1.1";
+    public const string AppVersion = "1.1.2";
     public const string RepoSlug   = "ulkdome-bit/wow-forever-raid-audit";
     public const string Branch     = "main";
 
@@ -2262,7 +2298,7 @@ public class MainForm : Form {
         AddLabel(top, "Raid Zone:", 12, 52);
         cbZone = new ComboBox { Left = 96, Top = 48, Width = 155, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = InputDark, ForeColor = TextLight, FlatStyle = FlatStyle.Flat };
         cbZone.Items.AddRange(new object[] { "All Raid Zones", "Hyjal Summit", "The Barrow Deeps", "Onyxia's Lair" });
-        cbZone.SelectedIndex = 1;
+        cbZone.SelectedIndex = 0;
 
         AddLabel(top, "Pricing:", 268, 52);
         cbPriceDay = new ComboBox { Left = 324, Top = 48, Width = 190, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = InputDark, ForeColor = TextLight, FlatStyle = FlatStyle.Flat };
@@ -2471,7 +2507,8 @@ public class MainForm : Form {
 
         string defaultLogs = Path.Combine(root, "Logs");
         if (Directory.Exists(defaultLogs)) {
-            var files = new DirectoryInfo(defaultLogs).GetFiles("WoWCombatLog-*.txt").OrderByDescending(f => f.LastWriteTime).ToList();
+            var files = new DirectoryInfo(defaultLogs).GetFiles("WoWCombatLog-*.txt")
+                .OrderByDescending(f => Math.Max(f.CreationTimeUtc.Ticks, f.LastWriteTimeUtc.Ticks)).ToList();
             foreach (var f in files) cbLog.Items.Add(f.FullName);
             if (files.Count > 0) cbLog.SelectedIndex = 0;
         }
@@ -2572,6 +2609,17 @@ public class MainForm : Form {
         }
 
         btnRun.Enabled = false;
+        long liveBytes = 0;
+        try {
+            using (var fsCheck = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+                liveBytes = fsCheck.Length;
+            }
+        } catch { }
+        if (liveBytes == 0) {
+            btnRun.Enabled = true;
+            lblStatus.Text = "Log is 0 bytes — WoW buffers combat log until first combat flush or /reload (previous live data kept).";
+            return;
+        }
         lblStatus.Text = "Parsing combat log (consumes + gear + enchants + deaths)...";
         try {
             var sw = System.Diagnostics.Stopwatch.StartNew();
@@ -2598,15 +2646,20 @@ public class MainForm : Form {
             RenderAll(summary);
             btnCopyMd.Enabled = summary.Rows.Count > 0;
             btnExportCsv.Enabled = summary.Rows.Count > 0;
-            // Automatically push fresh LiveData.lua to the ForeverRaidAudit in-game addon if installed!
+            // Automatically push fresh LiveData.lua to the ForeverRaidAudit in-game addon (never wipe existing data with 0 pulls!)
             string pricingLbl = cbPriceDay.SelectedItem != null ? cbPriceDay.SelectedItem.ToString() : "Latest Live Scan";
             string syncedLua = "";
-            try { syncedLua = InGameAddonSync.ExportLiveData(summary, logPath, pricingLbl); } catch { }
+            if (summary.Rows.Count > 0) {
+                try { syncedLua = InGameAddonSync.ExportLiveData(summary, logPath, pricingLbl); } catch { }
+            }
             string syncTag = !string.IsNullOrEmpty(syncedLua) ? " | Synced to /reload" : "";
             string missNote = LocalGameData.UnresolvedItemIds.Count > 0
                 ? string.Format(" | {0} unresolved IDs logged", LocalGameData.UnresolvedItemIds.Count)
                 : "";
-            lblStatus.Text = string.Format("Parsed in {0:0.0}s ({1} raiders, {2} pulls){3}{4}", sw.Elapsed.TotalSeconds, summary.Rows.Count, summary.TotalPulls, syncTag, missNote);
+            lblStatus.Text = summary.TotalPulls == 0
+                ? string.Format("Parsed {0:0.0} KB ({1}) — 0 boss pulls logged yet (data populates after first pull starts & flushes).",
+                    liveBytes / 1024.0, summary.ZonesFound.Count > 0 ? string.Join(" + ", summary.ZonesFound) : "no matching zone — try 'All Raid Zones'")
+                : string.Format("Parsed in {0:0.0}s ({1} raiders, {2} pulls){3}{4}", sw.Elapsed.TotalSeconds, summary.Rows.Count, summary.TotalPulls, syncTag, missNote);
             if (trayIcon != null && liveWatchEnabled) {
                 string z = summary.ZonesFound.Count > 0 ? string.Join("+", summary.ZonesFound) : "Raid";
                 string tip = string.Format("ForeverRaidAudit LIVE: {0} ({1}p, {2:0}g) @ {3}", z, summary.TotalPulls, summary.GuildTotalG, DateTime.Now.ToString("HH:mm:ss"));
@@ -2648,7 +2701,7 @@ public class MainForm : Form {
             if (trayIcon != null) { trayIcon.Visible = false; trayIcon.Dispose(); }
         };
 
-        liveTimer = new System.Windows.Forms.Timer { Interval = 3000 };
+        liveTimer = new System.Windows.Forms.Timer { Interval = 2000 };
         liveTimer.Tick += async (s, e) => await LiveWatchTickAsync();
     }
 
@@ -2713,31 +2766,50 @@ public class MainForm : Form {
             string logsDir = Path.Combine(root, "Logs");
             if (!Directory.Exists(logsDir)) return;
 
-            var newest = new DirectoryInfo(logsDir).GetFiles("WoWCombatLog-*.txt").OrderByDescending(f => f.LastWriteTime).FirstOrDefault();
+            var newest = new DirectoryInfo(logsDir).GetFiles("WoWCombatLog-*.txt")
+                .OrderByDescending(f => Math.Max(f.CreationTimeUtc.Ticks, f.LastWriteTimeUtc.Ticks)).FirstOrDefault();
             if (newest == null) return;
 
+            // Open with FileStream to query true NTFS stream length (FileInfo.Length can stay stale/0 while WoW holds the handle open!)
+            long curLen = 0;
+            string tail = "";
             bool switchedFile = (newest.FullName != liveTrackedLog);
-            long curLen = newest.Length;
-            if (!switchedFile && curLen <= liveLastLength) return;
-
-            bool shouldSync = switchedFile;
-            if (!shouldSync) {
-                long readStart = liveLastLength;
-                long delta = curLen - readStart;
-                if (delta > 0) {
+            long prevLen = switchedFile ? 0 : liveLastLength;
+            using (var fs = new FileStream(newest.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
+                curLen = fs.Length;
+                if (!switchedFile && curLen <= prevLen) return;
+                if (curLen > prevLen) {
+                    long delta = curLen - prevLen;
                     int cap = (int)Math.Min(delta, 512 * 1024);
                     byte[] buf = new byte[cap];
-                    using (var fs = new FileStream(newest.FullName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete)) {
-                        fs.Seek(curLen - cap, SeekOrigin.Begin);
-                        int got = fs.Read(buf, 0, cap);
-                        string tail = Encoding.UTF8.GetString(buf, 0, got);
-                        if (tail.IndexOf("ENCOUNTER_END,", StringComparison.Ordinal) >= 0 ||
-                            tail.IndexOf("COMBATANT_INFO,", StringComparison.Ordinal) >= 0) {
-                            shouldSync = true;
-                        } else if (delta >= 65536 && (DateTime.Now - liveLastSyncTime).TotalSeconds >= 20) {
-                            shouldSync = true;
-                        }
+                    fs.Seek(curLen - cap, SeekOrigin.Begin);
+                    int got = fs.Read(buf, 0, cap);
+                    tail = Encoding.UTF8.GetString(buf, 0, got);
+                }
+            }
+
+            if (curLen == 0) {
+                if (switchedFile) {
+                    liveTrackedLog = newest.FullName;
+                    liveLastLength = 0;
+                    if (cbLog.Text != newest.FullName) {
+                        if (!cbLog.Items.Contains(newest.FullName)) cbLog.Items.Insert(0, newest.FullName);
+                        cbLog.Text = newest.FullName;
                     }
+                    lblStatus.Text = "Live Watch ON — tracking " + newest.Name + " (0 KB buffered; waiting for first combat flush / pull)...";
+                }
+                return;
+            }
+
+            bool shouldSync = switchedFile || (prevLen == 0);
+            if (!shouldSync) {
+                long delta = curLen - prevLen;
+                if (tail.IndexOf("ENCOUNTER_END,", StringComparison.Ordinal) >= 0 ||
+                    tail.IndexOf("ENCOUNTER_START,", StringComparison.Ordinal) >= 0 ||
+                    tail.IndexOf("COMBATANT_INFO,", StringComparison.Ordinal) >= 0) {
+                    shouldSync = true;
+                } else if (delta >= 32768 && (DateTime.Now - liveLastSyncTime).TotalSeconds >= 15) {
+                    shouldSync = true;
                 }
             }
 

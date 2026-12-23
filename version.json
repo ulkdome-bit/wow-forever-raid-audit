@@ -1,7 +1,7 @@
 {
-  "version": "1.1.1",
-  "notes": "Fixes: (1) Auto-discovery now picks account-level SavedVariables\\Auctionator.lua instead of empty per-character files, (2) Fixed top-right Auctionator Browse ('...') button and status label positioning so they never clip off-screen, (3) Situational swap enchants (e.g. swapping to an unenchanted resist cloak for a few pulls) no longer flag an enchanted main cloak as missing, (4) Removed '&' underline mnemonics in UI labels.",
-  "exe_url": "https://github.com/ulkdome-bit/wow-forever-raid-audit/releases/download/v1.1.1/WowForeverRaidAudit.exe",
+  "version": "1.1.2",
+  "notes": "Live-log fixes: (1) Handles combat logs started AFTER zoning into a raid (auto-detects raid zone from first ENCOUNTER_START when no ZONE_CHANGE header exists), (2) Reads real live NTFS FileStream length instead of stale FileInfo.Length on open WoW combat logs, (3) Never overwrites LiveData.lua with an empty 0-pull raid when WoW hasn't flushed its first combat buffer yet, (4) Defaults Raid Zone to 'All Raid Zones' and polls every 2s.",
+  "exe_url": "https://github.com/ulkdome-bit/wow-forever-raid-audit/releases/download/v1.1.2/WowForeverRaidAudit.exe",
   "items_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_items.tsv",
   "enchants_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_enchants.tsv"
 }
