@@ -1,7 +1,7 @@
 {
-  "version": "1.3.0",
-  "notes": "Modern UI Overhaul + Raid Date & Duration: (1) Sleek esports-style dark dashboard with 4 live KPI summary cards, custom dark tab bar (no harsh white Windows tabs), and class-colored raider names, (2) Human-readable Raid Log picker showing Date, Start Time, and Size instead of raw file paths, (3) Raid Date & Duration (e.g. Tue, Dec 22, 2026 • 1h 27m) displayed in the main dashboard, Discord Review Card PNGs, Discord text exports, and LiveData.lua, (4) Cleaner button hierarchy with secondary utilities tucked into the brand header.",
-  "exe_url": "https://github.com/ulkdome-bit/wow-forever-raid-audit/releases/download/v1.3.0/WowForeverRaidAudit.exe",
+  "version": "1.4.0",
+  "notes": "By Boss & Pulls Breakdown: Added a dedicated 'By Boss & Pulls' tab showing exact gold spent per boss, gold per pull, kill/wipe duration, potions, deaths, and plain-English gear/flask/death errors for every boss (plus a raid-wide pre-raid/trash buff reconciliation row). Click any boss to see each raider's spend on that boss and every pull's errors, with 1-click Discord copy.",
+  "exe_url": "https://github.com/ulkdome-bit/wow-forever-raid-audit/releases/download/v1.4.0/WowForeverRaidAudit.exe",
   "items_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_items.tsv",
   "enchants_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_enchants.tsv",
   "consumes_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_consumes.tsv"
