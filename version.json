@@ -1,7 +1,8 @@
 {
-  "version": "1.1.6",
-  "notes": "Potion Spell ID Fixes: Fixed all 6 Frenzy Potion tiers (Major Frenzy Potion is spell ID 1251940, not 1251939 — now properly credits Lee-Um, Jelkin, etc.), plus added Potion of Elemental Purging (1252558), Potion of Beast Slaying (1252559), Major Discolored Healing Potion (1231578), and Gordok Green Grog (22789).",
-  "exe_url": "https://github.com/ulkdome-bit/wow-forever-raid-audit/releases/download/v1.1.6/WowForeverRaidAudit.exe",
+  "version": "1.2.0",
+  "notes": "Complete WoW Forever DB2 Consumable Engine (533+ items!): (1) Auto-loads wowf_consumes.tsv generated directly from WoW Forever 1.60.1 ItemEffect/ItemXItemEffect/Item DB2 tables — automatically tracking EVERY Alchemy potion, elixir, flask, scroll, oil, stone, poison, explosive, bandage, and juju priced live from Auctionator (fixes Elixir of Holy Power, Gift of Arthas, Elixir of the Phalanx item ID 250329, Potion of Demon Slaying, Magic Res Pot, The Big One, Scrolls, Poisons, etc.), (2) Credits pre-raid active Elixirs / Gift of Arthas / Firewater / Rum from COMBATANT_INFO when players buffed before logging started.",
+  "exe_url": "https://github.com/ulkdome-bit/wow-forever-raid-audit/releases/download/v1.2.0/WowForeverRaidAudit.exe",
   "items_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_items.tsv",
-  "enchants_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_enchants.tsv"
+  "enchants_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_enchants.tsv",
+  "consumes_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_consumes.tsv"
 }

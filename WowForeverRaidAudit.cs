@@ -808,7 +808,9 @@ public static class AuditEngine {
             {"1251940", new SpellDef("Major Frenzy Potion","250943","Potion",1,9999)},
             {"1252558", new SpellDef("Potion of Elemental Purging","250954","Potion",1,5000)},
             {"1252559", new SpellDef("Potion of Beast Slaying","250955","Potion",1,5000)},
-            {"1231578", new SpellDef("Major Discolored Healing Potion","245691","Potion",1,2500)},
+            {"1231578", new SpellDef("Major Discolored Healing Potion","241650","Potion",1,2500)},
+            {"11406",   new SpellDef("Potion of Demon Slaying","9224","Potion",1,8600)},
+            {"11364",   new SpellDef("Magic Resistance Potion","9036","Potion",1,1900)},
             {"17528",   new SpellDef("Mighty Rage Potion","13442","Potion",1,9000)},
             {"6613",    new SpellDef("Great Rage Potion","5633","Potion",1,2500)},
             {"17534",   new SpellDef("Major Healing Potion","13446","Potion",1,2999)},
@@ -829,12 +831,14 @@ public static class AuditEngine {
             {"11474",   new SpellDef("Elixir of Shadow Power","9264","Elixir",1,7500)},
             {"7844",    new SpellDef("Elixir of Fire Power","6373","Elixir",1,2899)},
             {"1250948", new SpellDef("Greater Mageblood Elixir","250341","Elixir",1,8344)},
-            {"1250944", new SpellDef("Lesser Mageblood Elixir","20007","Elixir",1,3000)},
+            {"1250944", new SpellDef("Lesser Mageblood Elixir","250340","Elixir",1,1100)},
             {"1250931", new SpellDef("Elixir of Greater Fortitude","250335","Elixir",1,4754)},
             {"1250928", new SpellDef("Elixir of Fortitude","250334","Elixir",1,2000)},
-            {"1250920", new SpellDef("Elixir of the Phalanx","250330","Elixir",1,5685)},
+            {"1250920", new SpellDef("Elixir of the Phalanx","250329","Elixir",1,7300)},
             {"1250926", new SpellDef("Greater Cleric's Elixir","250333","Elixir",1,4500)},
             {"1250972", new SpellDef("Elixir of Nature Power","250343","Elixir",1,7511)},
+            {"1310077", new SpellDef("Elixir of Holy Power","21546","Elixir",1,7000)},
+            {"11371",   new SpellDef("Gift of Arthas","9088","Elixir",1,6300)},
             {"1250941", new SpellDef("Elixir of Sages","250338","Elixir",1,14000)},
             {"1250932", new SpellDef("Elixir of Wicked Regen","250336","Elixir",1,4500)},
             {"1245249", new SpellDef("Elixir of Minor Force","247755","Elixir",1,100)},
@@ -865,9 +869,32 @@ public static class AuditEngine {
             {"28891",   new SpellDef("Consecrated Sharpening Stone","23122","Misc",1,5000)},
             {"13241",   new SpellDef("Goblin Sapper Charge","10646","Misc",1,5687)},
             {"23063",   new SpellDef("Dense Dynamite","18641","Misc",1,3000)},
+            {"12562",   new SpellDef("The Big One","10586","Misc",1,6100)},
             {"9512",    new SpellDef("Thistle Tea","7676","Misc",1,699)}
         };
+
+        // Auto-load full WoW Forever DB2 consumable catalog (533+ Alchemy potions, elixirs, flasks, scrolls, poisons, explosives, oils, stones)
+        // generated directly from official ItemEffect + ItemXItemEffect + Item DB2 tables!
+        try {
+            string consPath = Path.Combine(LocalGameData.AppDir, "wowf_consumes.tsv");
+            if (File.Exists(consPath)) {
+                foreach (var raw in File.ReadAllLines(consPath, Encoding.UTF8)) {
+                    if (string.IsNullOrEmpty(raw)) continue;
+                    var p = raw.Split('\t');
+                    if (p.Length < 6) continue;
+                    string sid = p[0].Trim();
+                    if (string.IsNullOrEmpty(sid) || m.ContainsKey(sid)) continue;
+                    int chg = 1;
+                    long fb = 1000;
+                    int.TryParse(p[4], out chg); if (chg < 1) chg = 1;
+                    long.TryParse(p[5], out fb); if (fb < 100) fb = 1000;
+                    m[sid] = new SpellDef(p[2].Trim(), p[1].Trim(), p[3].Trim(), chg, fb);
+                }
+            }
+        } catch { }
+
         if (includeDemonicRune) m["16666"] = new SpellDef("Demonic Rune","20520","Misc",1,41000);
+        else m.Remove("16666");
         return m;
     }
 
@@ -1084,6 +1111,8 @@ public static class AuditEngine {
         int encounterDeaths = 0;
         var castFlask = new HashSet<string>();
         var preFlaskAdded = new HashSet<string>();
+        var castBuffConsume = new HashSet<string>();
+        var preBuffAdded = new HashSet<string>();
         var rangeHits = new Dictionary<string, int>();
         var gearItemRegex = new Regex(@"\((\d+),(\d+),\(([^)]*)\),\([^)]*\),\([^)]*\)\)", RegexOptions.Compiled);
         var bracketRegex = new Regex(@"\[[^\]]*\]", RegexOptions.Compiled);
@@ -1198,6 +1227,7 @@ public static class AuditEngine {
                     // Jujus are counted on SPELL_AURA_APPLIED/REFRESH (avoid double count)
                     if (spellMap.ContainsKey(sid) && !jujuIds.Contains(sid)) {
                         DateTime dt = ParseLogTime(tsStr);
+                        castBuffConsume.Add(g + "|" + sid);
                         if (flaskCastIds.Contains(sid)) {
                             castFlask.Add(g + "|" + sid);
                             if (dt != DateTime.MinValue) r.LastFlaskSeenTime = dt;
@@ -1245,6 +1275,18 @@ public static class AuditEngine {
                                 }
                             }
                             if (elixirBuffIds.Contains(sid)) hasElixir = true;
+                            // Credit pre-raid active Elixirs / Gift of Arthas / Firewater / Alcohol seen in COMBATANT_INFO before any cast in log
+                            SpellDef buffDef;
+                            if (!flaskBuffIds.Contains(sid) && !jujuIds.Contains(sid) && spellMap.TryGetValue(sid, out buffDef)) {
+                                if (buffDef.Category == "Elixir" || sid == "17038" || sid == "25804" || sid == "22789" || sid == "22790") {
+                                    string bk = g + "|" + sid;
+                                    if (!castBuffConsume.Contains(bk) && !preBuffAdded.Contains(bk)) {
+                                        preBuffAdded.Add(bk);
+                                        if (!r.SpellCounts.ContainsKey(sid)) r.SpellCounts[sid] = 0;
+                                        r.SpellCounts[sid]++;
+                                    }
+                                }
+                            }
                             // Credit pre-applied / out-of-range Jujus seen in COMBATANT_INFO (1 per 30 min)
                             if (jujuIds.Contains(sid) && pullTime != DateTime.MinValue) {
                                 DateTime lastJ;
@@ -2084,11 +2126,12 @@ public class UpdateInfo {
     public string ExeUrl;
     public string ItemsUrl;
     public string EnchantsUrl;
+    public string ConsumesUrl;
     public bool HasUpdate;
 }
 
 public static class AppUpdater {
-    public const string AppVersion = "1.1.6";
+    public const string AppVersion = "1.2.0";
     public const string RepoSlug   = "ulkdome-bit/wow-forever-raid-audit";
     public const string Branch     = "main";
 
@@ -2114,6 +2157,7 @@ public static class AppUpdater {
             ExeUrl = "https://raw.githubusercontent.com/" + RepoSlug + "/" + Branch + "/WowForeverRaidAudit.exe",
             ItemsUrl = "https://raw.githubusercontent.com/" + RepoSlug + "/" + Branch + "/wowf_items.tsv",
             EnchantsUrl = "https://raw.githubusercontent.com/" + RepoSlug + "/" + Branch + "/wowf_enchants.tsv",
+            ConsumesUrl = "https://raw.githubusercontent.com/" + RepoSlug + "/" + Branch + "/wowf_consumes.tsv",
             HasUpdate = false
         };
 
@@ -2132,9 +2176,11 @@ public static class AppUpdater {
                     string uExe = ExtractJsonString(json, "exe_url");
                     string uItm = ExtractJsonString(json, "items_url");
                     string uEnc = ExtractJsonString(json, "enchants_url");
+                    string uCon = ExtractJsonString(json, "consumes_url");
                     if (!string.IsNullOrEmpty(uExe)) info.ExeUrl = uExe;
                     if (!string.IsNullOrEmpty(uItm)) info.ItemsUrl = uItm;
                     if (!string.IsNullOrEmpty(uEnc)) info.EnchantsUrl = uEnc;
+                    if (!string.IsNullOrEmpty(uCon)) info.ConsumesUrl = uCon;
                 }
             } catch { }
 
@@ -2181,6 +2227,12 @@ public static class AppUpdater {
                 if (!string.IsNullOrEmpty(info.EnchantsUrl)) {
                     byte[] eb = wc.DownloadData(info.EnchantsUrl + "?t=" + DateTime.UtcNow.Ticks);
                     if (eb.Length > 1000) File.WriteAllBytes(Path.Combine(appDir, "wowf_enchants.tsv"), eb);
+                }
+            } catch { }
+            try {
+                if (!string.IsNullOrEmpty(info.ConsumesUrl)) {
+                    byte[] cb = wc.DownloadData(info.ConsumesUrl + "?t=" + DateTime.UtcNow.Ticks);
+                    if (cb.Length > 1000) File.WriteAllBytes(Path.Combine(appDir, "wowf_consumes.tsv"), cb);
                 }
             } catch { }
         }
