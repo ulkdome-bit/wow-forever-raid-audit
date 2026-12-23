@@ -942,9 +942,14 @@ public static class AuditEngine {
         else { allowedZones.Add("Hyjal Summit"); allowedZones.Add("The Rootspire"); allowedZones.Add("The Barrow Deeps"); allowedZones.Add("Onyxia's Lair"); }
 
         var spellMap = BuildSpellMap(demonicAsDark);
-        var flaskCastIds = new HashSet<string> { "17628","17627","17626","17629","1293741","1293742","1293740","1293743" };
-        // Includes COMBATANT_INFO buff IDs for Classic Flasks + WoW Forever Natural Flasks
-        var flaskBuffIds = new HashSet<string> { "17628","17627","17626","17629","1293741","1293742","1293740","1293743","1248406","1248420","1248422","1248424" };
+        var flaskCastIds = new HashSet<string> { "17628","17627","17626","17629","1293741","1293742","1293740","1293743","1293559","1293560","1293561","1293562" };
+        // Exact DB2 Flask buff IDs (Classic + WoW Forever Natural / Old Gods flasks; excludes 1248406/1248420/1248422 which are Well Fed food buffs!)
+        var flaskBuffIds = new HashSet<string> {
+            "17628","17627","17626","17629",
+            "1293741","1293742","1293740","1293743",
+            "1293559","1293560","1293561","1293562",
+            "1213544","1213546","1213548","1213552","1213886","1213892","1213897","1213901"
+        };
         var elixirBuffIds = new HashSet<string>();
         foreach (var kv in spellMap) if (kv.Value.Category == "Elixir") elixirBuffIds.Add(kv.Key);
         elixirBuffIds.Add("17038"); // Winterfall Firewater
@@ -1186,15 +1191,18 @@ public static class AuditEngine {
                         string buffStr = mb[2].Value;
 
                         // Check Flask & Elixir buffs
+                        // COMBAT_LOG_VERSION 22 (WoW Forever 1.60.1) writes 3-tuples: (sourceGUID, spellId, stacks)
+                        // Auto-detect stride 3 vs legacy stride 2 so every single aura is inspected!
                         bool hasFlask = false;
                         bool hasElixir = false;
                         var bParts = buffStr.Trim('[', ']').Split(',');
-                        for (int i = 0; i + 1 < bParts.Length; i += 2) {
+                        int auraStride = (bParts.Length >= 3 && bParts[0].IndexOf('-') >= 0 && bParts[2].IndexOf('-') < 0) ? 3 : 2;
+                        for (int i = 0; i + 1 < bParts.Length; i += auraStride) {
                             string sid = bParts[i + 1].Trim();
                             if (flaskBuffIds.Contains(sid)) {
                                 hasFlask = true;
                                 if (pullTime != DateTime.MinValue) r.LastFlaskSeenTime = pullTime;
-                                if (flaskCastIds.Contains(sid)) {
+                                if (flaskCastIds.Contains(sid) && spellMap.ContainsKey(sid)) {
                                     string fk = g + "|" + sid;
                                     if (!castFlask.Contains(fk) && !preFlaskAdded.Contains(fk)) {
                                         preFlaskAdded.Add(fk);
@@ -1959,7 +1967,7 @@ public class UpdateInfo {
 }
 
 public static class AppUpdater {
-    public const string AppVersion = "1.1.2";
+    public const string AppVersion = "1.1.3";
     public const string RepoSlug   = "ulkdome-bit/wow-forever-raid-audit";
     public const string Branch     = "main";
 

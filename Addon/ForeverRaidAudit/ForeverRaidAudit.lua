@@ -468,6 +468,7 @@ end
 
 local evt = CreateFrame("Frame")
 evt:RegisterEvent("PLAYER_LOGIN")
+evt:RegisterEvent("PLAYER_ENTERING_WORLD")
 evt:RegisterEvent("ZONE_CHANGED_NEW_AREA")
 evt:SetScript("OnEvent", function(self, event)
     if event == "PLAYER_LOGIN" then
