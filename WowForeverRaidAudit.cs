@@ -800,10 +800,15 @@ public static class AuditEngine {
             {"11903",   new SpellDef("Greater Mana Potion","6149","Potion",1,1500)},
             {"1251932", new SpellDef("Major Spellblasting Potion","250937","Potion",1,11800)},
             {"1251931", new SpellDef("Superior Spellblasting Potion","250936","Potion",1,5993)},
-            {"1251936", new SpellDef("Frenzy Potion","250940","Potion",1,1439)},
-            {"1251937", new SpellDef("Greater Frenzy Potion","250941","Potion",1,5268)},
-            {"1251938", new SpellDef("Superior Frenzy Potion","250942","Potion",1,8799)},
-            {"1251939", new SpellDef("Major Frenzy Potion","250943","Potion",1,9999)},
+            {"1251935", new SpellDef("Minor Frenzy Potion","250938","Potion",1,500)},
+            {"1251936", new SpellDef("Lesser Frenzy Potion","250939","Potion",1,1000)},
+            {"1251937", new SpellDef("Frenzy Potion","250940","Potion",1,1439)},
+            {"1251938", new SpellDef("Greater Frenzy Potion","250941","Potion",1,5268)},
+            {"1251939", new SpellDef("Superior Frenzy Potion","250942","Potion",1,8799)},
+            {"1251940", new SpellDef("Major Frenzy Potion","250943","Potion",1,9999)},
+            {"1252558", new SpellDef("Potion of Elemental Purging","250954","Potion",1,5000)},
+            {"1252559", new SpellDef("Potion of Beast Slaying","250955","Potion",1,5000)},
+            {"1231578", new SpellDef("Major Discolored Healing Potion","245691","Potion",1,2500)},
             {"17528",   new SpellDef("Mighty Rage Potion","13442","Potion",1,9000)},
             {"6613",    new SpellDef("Great Rage Potion","5633","Potion",1,2500)},
             {"17534",   new SpellDef("Major Healing Potion","13446","Potion",1,2999)},
@@ -847,6 +852,7 @@ public static class AuditEngine {
             {"27869",   new SpellDef("Dark Rune","20520","Misc",1,41000)},
             {"17038",   new SpellDef("Winterfall Firewater","12820","Misc",1,12500)},
             {"25804",   new SpellDef("Rumsey Rum Black Label","21151","Misc",1,3700)},
+            {"22789",   new SpellDef("Gordok Green Grog","18269","Misc",1,1500)},
             {"22790",   new SpellDef("Kreeg's Stout Beatdown","18284","Misc",1,1500)},
             {"25121",   new SpellDef("Wizard Oil","20750","Misc",5,10900)},
             {"25120",   new SpellDef("Lesser Mana Oil","20747","Misc",5,3100)},
@@ -2082,7 +2088,7 @@ public class UpdateInfo {
 }
 
 public static class AppUpdater {
-    public const string AppVersion = "1.1.5";
+    public const string AppVersion = "1.1.6";
     public const string RepoSlug   = "ulkdome-bit/wow-forever-raid-audit";
     public const string Branch     = "main";
 

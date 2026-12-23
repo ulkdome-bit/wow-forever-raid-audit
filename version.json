@@ -1,7 +1,7 @@
 {
-  "version": "1.1.5",
-  "notes": "Discord Review Card Clarity: Added a dedicated untruncated 'Flagged Issues & Details' callout box to generated Review Card PNGs that lists every bad gear/trinket swap (with boss names), unflasked pull, missing enchant, and early no-def death in full wrapped text, plus widened the gear/enchant column (+80px) so inline flags are clear at a glance.",
-  "exe_url": "https://github.com/ulkdome-bit/wow-forever-raid-audit/releases/download/v1.1.5/WowForeverRaidAudit.exe",
+  "version": "1.1.6",
+  "notes": "Potion Spell ID Fixes: Fixed all 6 Frenzy Potion tiers (Major Frenzy Potion is spell ID 1251940, not 1251939 — now properly credits Lee-Um, Jelkin, etc.), plus added Potion of Elemental Purging (1252558), Potion of Beast Slaying (1252559), Major Discolored Healing Potion (1231578), and Gordok Green Grog (22789).",
+  "exe_url": "https://github.com/ulkdome-bit/wow-forever-raid-audit/releases/download/v1.1.6/WowForeverRaidAudit.exe",
   "items_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_items.tsv",
   "enchants_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_enchants.tsv"
 }
