@@ -1,7 +1,7 @@
 {
-  "version": "1.5.0",
-  "notes": "WarcraftLogs Direct Import: Added an 'Import WCL' button & dialog to import any WarcraftLogs report URL or code directly via the official WarcraftLogs v2 GraphQL API (using free Client ID/Secret saved locally in wcl_config.ini). Automatically pulls fights, CombatantInfo gear/enchants/auras, casts, buffs, hunter auto-shots, and deaths into a cached local combat log and runs the full Consume, Hygiene, By-Boss, and Discord Review Card audit!",
-  "exe_url": "https://github.com/ulkdome-bit/wow-forever-raid-audit/releases/download/v1.5.0/WowForeverRaidAudit.exe",
+  "version": "2.0.0",
+  "notes": "v2.0.0 Complete UI/UX Revamp + 20-Man & 10-Man Split WCL Combiner: Brand-new Obsidian-Slate sidebar navigation with Executive Overview Dashboard (4 KPI cards, clickable Top Spenders chart, plain-English tagged Key Errors callouts, Guild Category Mix & Role Averages, Costliest Bosses), instant search + role/error filter pills, collapsible Inspector, inline gold proportion bars, rounded Grade/Kill pill badges, native Windows dark title bar, auto-load on startup, AND a dead-simple 'Import / Merge WCL' combiner that merges your 20-man + parallel 10-man splits with automatic 20-man duplicate skipping and cross-log player unification!",
+  "exe_url": "https://github.com/ulkdome-bit/wow-forever-raid-audit/releases/download/v2.0.0/WowForeverRaidAudit.exe",
   "items_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_items.tsv",
   "enchants_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_enchants.tsv",
   "consumes_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_consumes.tsv"

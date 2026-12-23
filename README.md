@@ -1,27 +1,25 @@
-# WoW Forever — Post-Raid Consume & Hygiene Auditor
+# WoW Forever — Raid Consume, Hygiene & Split Audit (`v2.0.0`)
 
-A lightweight, zero-dependency Windows GUI app (`WowForeverRaidAudit.exe`) for **World of Warcraft: Forever** that parses Advanced Combat Logs (`WoWCombatLog-*.txt`) and live `Auctionator.lua` prices to audit post-raid consumable spend, enchants, gear/trinket hygiene, and flex/offspec swaps.
+A lightweight, zero-dependency Windows GUI app (`WowForeverRaidAudit.exe`) for **World of Warcraft: Forever** that turns Advanced Combat Logs (`WoWCombatLog-*.txt`) and WarcraftLogs reports into an instant, plain-English raid breakdown using live `Auctionator.lua` prices.
 
-## Features
-- **Live Background Watcher & In-Game WoW AddOn (`ForeverRaidAudit`):** Toggle **`Live Watch: ON`** (and minimize to the system tray) during raid. The app watches your active `WoWCombatLog-*.txt` with live-safe file sharing, parses every pull automatically, and writes `Interface\AddOns\ForeverRaidAudit\LiveData.lua` so typing **`/reload`** in WoW immediately updates your in-game `/fra` dashboard (Spend + Hygiene tabs, hover tooltips with full consumes & flags, Shift-Click chat summary, Raid/Officer chat post, and optional auto `/combatlog` in raids).
-- **Tab 1 — Consume Spend Audit:** Tracks Flasks (including WoW Forever Natural Flasks), Elixirs, Jujus (priced 1:1 via Winterspring E'kos), Combat & Mana Potions (including all 4 Frenzy Potion tiers), Thistle Tea, Dark/Demonic Runes, Winterfall Firewater, Wizard/Mana Oils, Sharpening Stones & Weightstones (cast + weapon temp-enchant detection), Sappers/Dynamite, and Hunter Ammo.
-- **Tab 2 — Raid Hygiene & Behavior Audit:** Flags missing core enchants (role-aware: Cloak required for Tanks/Melee/Hunters, optional for P1 Casters/Healers), missing Head/Leg Arcanums, accidental/non-raid gear & trinkets, unflasked pulls, potion counts, and early preventable deaths.
-- **Main Spec vs. Flex / Offspec Separation:** Automatically detects flex-spec swaps (≥ 4 core armor/weapon slots swapped) and evaluates offspec gear separately so stepping up to flex-heal or off-tank never penalizes Main Spec grades.
-- **Click-to-Inspect Player Breakdown:** Click any raider to see their complete untruncated Consumes table and all 17 combat Gear & Enchant slots (with a Main Spec / Flex Spec dropdown switcher).
-- **1-Click Discord Review Card (PNG Image):** Generates a clean, dark-mode review card image ready to `Ctrl+V` straight into Discord channels or DMs (mobile & desktop friendly), plus `Save PNG...` and `Copy Text`.
-- **Complete WoW Forever Item & Enchant Database:** Loads 25,300+ items and 2,200+ exact WoW Forever enchants from bundled DB2 TSVs (`wowf_items.tsv` / `wowf_enchants.tsv`), your local `DBCache.bin`, and local addons — plus a 1-click **`Sync Forever DB`** button to pull the latest `wago.tools` build after patches.
-- **Automatic GitHub Update Prompt:** Checks `version.json` and GitHub Releases on launch (and via **`Check Updates`**), prompting to automatically download, hot-swap, and relaunch when a newer version is published.
+## What's New in `v2.0.0`
+- **Executive Overview Dashboard:** Opens directly into your newest raid with 4 KPI cards (Session Date/Duration, Guild Gold Spend, Raid Prep `% Clean`, Potions & Deaths), clickable **Top Consume Spenders** bars, plain-English severity-tagged **Key Errors & Action Items** (`GEAR`, `FLASK`, `ENCH`, `0 POTS`, `DEATHS`), **Guild Category Mix + Role Averages**, and clickable **Costliest Bosses**.
+- **20-Man + 10-Man Split Combiner (`Import / Merge WCL`):** Merge the other 10-man group's WarcraftLogs link straight into your open raid—or combine up to 3 WCL links into one unified raid night. Automatically skips duplicate shared 20-man pulls, keeps parallel 10-man groups separate (`2 Kills (Splits)` with per-pull group tags), and unifies players across local + WCL logs.
+- **Obsidian-Slate Sidebar UI:** Clean left navigation with live count badges, single-row top bar, collapsible bottom Inspector, instant search + role/status filter pills, inline gold bars, rounded Grade/Kill pill badges, and a dedicated **Settings & AH Prices** modal keeping config clutter off the main screen.
+
+## Core Features
+- **533-Item DB2 Consumable Engine (`wowf_consumes.tsv`):** Auto-generated from WoW Forever DB2 tables—covers all Flasks (including Natural Flasks), Elixirs, Potions (including all Frenzy & Spellblasting tiers), Jujus, Wizard/Mana Oils, Sharpening Stones/Weightstones, Sappers/Dynamite, Runes, Food/Alcohol, and Hunter Ammo.
+- **By Boss & Pulls Breakdown:** Shows exact gold spent per boss and per pull (90s pre-pull + in-fight casts & hunter shots), plus a reconciling pre-raid/trash row and plain-English error summaries per pull.
+- **Raid Hygiene & Flex Spec Audit:** Role-aware enchant checks, bad gear/trinket flags (with Undead-boss Seal/Rune of the Dawn whitelisting), unflasked pull tracking, early no-defensive deaths, and automatic Main Spec vs. Flex Spec separation.
+- **1-Click Discord Review Cards (PNG):** Copies a clean dark-mode PNG review card straight to your clipboard (`Ctrl+V` into Discord) with full consumes, gear/enchants, and flagged issues.
+- **Live Background Watcher & In-Game AddOn (`ForeverRaidAudit`):** Watches active combat logs in the background and syncs `/reload` → `/fra` in-game after every pull.
+- **Automatic GitHub Updates:** Checks `version.json` and GitHub Releases on launch and prompts to hot-swap and relaunch automatically.
 
 ## Quick Start
-1. Double-click **`WowForeverRaidAudit.exe`** (Windows 10/11 — uses built-in `.NET Framework 4.x`, no install needed).
-2. Your `_forever_\Logs` folder and `Auctionator.lua` are auto-detected across drives.
-3. Click **`Run Full Raid Audit`**.
-4. Click any raider row and hit **`Copy Review Card (Image)`** → paste (`Ctrl+V`) into Discord.
+1. Double-click **`WowForeverRaidAudit.exe`** (Windows 10/11 — built-in `.NET Framework 4.x`, no install needed).
+2. Your `_forever_\Logs` and `Auctionator.lua` are auto-detected and your latest raid loads automatically.
+3. Click **`Import / Merge WCL`** to import from WarcraftLogs or combine a 20-man + two 10-man splits.
+4. Click any raider or boss to inspect details and copy PNG Review Cards or Discord tables.
 
 ## Building from Source
 Run **`Build_Exe.bat`** (uses Windows' built-in `.NET Framework 4.0` C# compiler `csc.exe` — no Visual Studio or SDK required).
-
-## Publishing an Update (Maintainer)
-1. Bump `AppVersion` in `WowForeverRaidAudit.cs` and `"version"` + `"notes"` in `version.json`.
-2. Run `Build_Exe.bat`.
-3. `git add . && git commit -m "Release v1.0.x" && git push` — all users will automatically be prompted to update on next launch.
