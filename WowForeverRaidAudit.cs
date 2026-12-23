@@ -888,6 +888,7 @@ public static class AuditEngine {
         public int NoDefDeaths = 0;
         public DateTime LastDefensiveTime = DateTime.MinValue;
         public DateTime LastFlaskSeenTime = DateTime.MinValue;
+        public string LastFlaskSeenSpellId = "";
         public Dictionary<string, DateTime> LastTempCredited = new Dictionary<string, DateTime>(); // key -> last credited time (30m dedupe)
         public Dictionary<string, DateTime> LastJujuCredited = new Dictionary<string, DateTime>(); // spellId -> last credited time (30m dedupe)
         public List<string> UnflaskedEncounters = new List<string>();
@@ -924,7 +925,7 @@ public static class AuditEngine {
         if (string.IsNullOrEmpty(encName)) return "";
         string e = encName.ToLowerInvariant();
         if (e.Contains("onyxia")) return "Onyxia's Lair";
-        if (e.Contains("stillwind") || e.Contains("council of thorns") || e.Contains("ala'ro") || e.Contains("time-lost") || e.Contains("sylvestris") || e.Contains("stormwraith"))
+        if (e.Contains("bandalar") || e.Contains("gloomlurker") || e.Contains("gharalis") || e.Contains("kathris") || e.Contains("ancient of decay") || e.Contains("eclipse") || e.Contains("stillwind") || e.Contains("council of thorns") || e.Contains("ala'ro") || e.Contains("time-lost") || e.Contains("sylvestris") || e.Contains("stormwraith") || e.Contains("nythus") || e.Contains("wild king"))
             return "Hyjal Summit";
         if (e.Contains("khalith") || e.Contains("amethrax") || e.Contains("tangleclaw") || e.Contains("umbrinoth"))
             return "The Barrow Deeps";
@@ -936,10 +937,20 @@ public static class AuditEngine {
         LocalGameData.EnsureLoaded(logPath);
 
         var allowedZones = new HashSet<string>();
-        if (zoneMode == "Hyjal") { allowedZones.Add("Hyjal Summit"); allowedZones.Add("The Rootspire"); }
-        else if (zoneMode == "Barrow") { allowedZones.Add("The Barrow Deeps"); }
-        else if (zoneMode == "Onyxia") { allowedZones.Add("Onyxia's Lair"); }
-        else { allowedZones.Add("Hyjal Summit"); allowedZones.Add("The Rootspire"); allowedZones.Add("The Barrow Deeps"); allowedZones.Add("Onyxia's Lair"); }
+        var allowedMapIds = new HashSet<string>();
+        if (zoneMode == "Hyjal") {
+            allowedZones.Add("Hyjal Summit"); allowedZones.Add("The Rootspire"); allowedZones.Add("The Undergrove"); allowedZones.Add("Pinnacle of the Dream");
+            allowedMapIds.Add("2981");
+        } else if (zoneMode == "Barrow") {
+            allowedZones.Add("The Barrow Deeps");
+        } else if (zoneMode == "Onyxia") {
+            allowedZones.Add("Onyxia's Lair");
+            allowedMapIds.Add("249");
+        } else {
+            allowedZones.Add("Hyjal Summit"); allowedZones.Add("The Rootspire"); allowedZones.Add("The Undergrove"); allowedZones.Add("Pinnacle of the Dream");
+            allowedZones.Add("The Barrow Deeps"); allowedZones.Add("Onyxia's Lair");
+            allowedMapIds.Add("2981"); allowedMapIds.Add("249");
+        }
 
         var spellMap = BuildSpellMap(demonicAsDark);
         var flaskCastIds = new HashSet<string> { "17628","17627","17626","17629","1293741","1293742","1293740","1293743","1293559","1293560","1293561","1293562" };
@@ -1030,7 +1041,7 @@ public static class AuditEngine {
                 if (rest.StartsWith("ZONE_CHANGE,")) {
                     var f = SplitCsv(rest, 4);
                     if (f.Count >= 3) {
-                        inZone = allowedZones.Contains(f[2]);
+                        inZone = allowedZones.Contains(f[2]) || allowedMapIds.Contains(f[1]);
                         if (inZone && zonesSeen.Add(f[2])) summary.ZonesFound.Add(f[2]);
                     }
                     continue;
@@ -1081,11 +1092,24 @@ public static class AuditEngine {
 
                 if (rest.StartsWith("ZONE_CHANGE,")) {
                     var f = SplitCsv(rest, 4);
-                    inZone = (f.Count >= 3 && allowedZones.Contains(f[2]));
+                    inZone = (f.Count >= 3 && (allowedZones.Contains(f[2]) || allowedMapIds.Contains(f[1])));
                     if (!inZone) inEncounter = false;
                     continue;
                 }
-                if (!inZone) continue;
+                // Track Flask SPELL_AURA_APPLIED / REFRESH even right before ZONE_CHANGE (WoW Forever re-applies Natural Flasks ~0.2s before ZONE_CHANGE on portal entry!)
+                if (!inZone) {
+                    if (rest.StartsWith("SPELL_AURA_APPLIED,") || rest.StartsWith("SPELL_AURA_REFRESH,")) {
+                        var f = SplitCsv(rest, 12);
+                        if (f.Count >= 11 && raiders.ContainsKey(f[5]) && (flaskCastIds.Contains(f[9]) || flaskBuffIds.Contains(f[9]))) {
+                            DateTime dt = ParseLogTime(tsStr);
+                            if (dt != DateTime.MinValue) {
+                                raiders[f[5]].LastFlaskSeenTime = dt;
+                                raiders[f[5]].LastFlaskSeenSpellId = f[9];
+                            }
+                        }
+                    }
+                    continue;
+                }
 
                 if (rest.StartsWith("ENCOUNTER_START,")) {
                     var f = SplitCsv(rest, 4);
@@ -1136,7 +1160,10 @@ public static class AuditEngine {
                     if (f.Count >= 11 && raiders.ContainsKey(f[5])) {
                         DateTime dt = ParseLogTime(tsStr);
                         if (flaskCastIds.Contains(f[9]) || flaskBuffIds.Contains(f[9])) {
-                            if (dt != DateTime.MinValue) raiders[f[5]].LastFlaskSeenTime = dt;
+                            if (dt != DateTime.MinValue) {
+                                raiders[f[5]].LastFlaskSeenTime = dt;
+                                raiders[f[5]].LastFlaskSeenSpellId = f[9];
+                            }
                         }
                         if (jujuIds.Contains(f[9])) {
                             string creditGuid = raiders.ContainsKey(f[1]) ? f[1] : f[5];
@@ -1222,9 +1249,18 @@ public static class AuditEngine {
                                 }
                             }
                         }
-                        // Also allow active Natural Flask aura within 2 hours (handles zone-in aura refresh)
+                        // Also allow active Natural Flask aura within 2 hours (handles zone-in aura refresh where COMBATANT_INFO omits Flask of Natural Precision)
                         if (!hasFlask && pullTime != DateTime.MinValue && r.LastFlaskSeenTime != DateTime.MinValue && (pullTime - r.LastFlaskSeenTime).TotalMinutes <= 119) {
                             hasFlask = true;
+                            string lsid = r.LastFlaskSeenSpellId;
+                            if (!string.IsNullOrEmpty(lsid) && flaskCastIds.Contains(lsid) && spellMap.ContainsKey(lsid)) {
+                                string fk = g + "|" + lsid;
+                                if (!castFlask.Contains(fk) && !preFlaskAdded.Contains(fk)) {
+                                    preFlaskAdded.Add(fk);
+                                    if (!r.SpellCounts.ContainsKey(lsid)) r.SpellCounts[lsid] = 0;
+                                    r.SpellCounts[lsid]++;
+                                }
+                            }
                         }
                         if (!hasFlask) {
                             r.UnflaskedPulls++;
@@ -1468,11 +1504,18 @@ public static class AuditEngine {
 
                 string badLabel;
                 if (KnownBadItems.TryGetValue(iid, out badLabel)) {
-                    if (!badEvents.ContainsKey(badLabel)) badEvents[badLabel] = new HashSet<string>();
-                    badEvents[badLabel].Add(snap.Encounter);
-                    if (!slotBadNotes.ContainsKey(s)) slotBadNotes[s] = new HashSet<string>();
-                    slotBadNotes[s].Add(badLabel + " on " + snap.Encounter);
-                    badThisPull = true;
+                    // Seal/Rune of the Dawn are valid on Undead bosses (Kathris the Haunted, Ancient of Decay, Time-Lost Battalion)
+                    bool undeadOk = badLabel.Contains("Undead-only trinket") && (
+                        snap.Encounter.IndexOf("Kathris", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        snap.Encounter.IndexOf("Ancient of Decay", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        snap.Encounter.IndexOf("Time-Lost", StringComparison.OrdinalIgnoreCase) >= 0);
+                    if (!undeadOk) {
+                        if (!badEvents.ContainsKey(badLabel)) badEvents[badLabel] = new HashSet<string>();
+                        badEvents[badLabel].Add(snap.Encounter);
+                        if (!slotBadNotes.ContainsKey(s)) slotBadNotes[s] = new HashSet<string>();
+                        slotBadNotes[s].Add(badLabel + " on " + snap.Encounter);
+                        badThisPull = true;
+                    }
                 } else if (ilvl > 0 && ilvl < 48 && s != 3 && s != 18 && s != 17 && !LowIlvlWhitelist.Contains(iid)) {
                     string itemNm = LocalGameData.GetItemName(iid);
                     string lbl = itemNm + " [Low iLvl " + ilvl + " < 48]";
@@ -1967,7 +2010,7 @@ public class UpdateInfo {
 }
 
 public static class AppUpdater {
-    public const string AppVersion = "1.1.3";
+    public const string AppVersion = "1.1.4";
     public const string RepoSlug   = "ulkdome-bit/wow-forever-raid-audit";
     public const string Branch     = "main";
 
