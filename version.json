@@ -1,7 +1,7 @@
 {
-  "version": "1.2.0",
-  "notes": "Complete WoW Forever DB2 Consumable Engine (533+ items!): (1) Auto-loads wowf_consumes.tsv generated directly from WoW Forever 1.60.1 ItemEffect/ItemXItemEffect/Item DB2 tables — automatically tracking EVERY Alchemy potion, elixir, flask, scroll, oil, stone, poison, explosive, bandage, and juju priced live from Auctionator (fixes Elixir of Holy Power, Gift of Arthas, Elixir of the Phalanx item ID 250329, Potion of Demon Slaying, Magic Res Pot, The Big One, Scrolls, Poisons, etc.), (2) Credits pre-raid active Elixirs / Gift of Arthas / Firewater / Rum from COMBATANT_INFO when players buffed before logging started.",
-  "exe_url": "https://github.com/ulkdome-bit/wow-forever-raid-audit/releases/download/v1.2.0/WowForeverRaidAudit.exe",
+  "version": "1.3.0",
+  "notes": "Modern UI Overhaul + Raid Date & Duration: (1) Sleek esports-style dark dashboard with 4 live KPI summary cards, custom dark tab bar (no harsh white Windows tabs), and class-colored raider names, (2) Human-readable Raid Log picker showing Date, Start Time, and Size instead of raw file paths, (3) Raid Date & Duration (e.g. Tue, Dec 22, 2026 • 1h 27m) displayed in the main dashboard, Discord Review Card PNGs, Discord text exports, and LiveData.lua, (4) Cleaner button hierarchy with secondary utilities tucked into the brand header.",
+  "exe_url": "https://github.com/ulkdome-bit/wow-forever-raid-audit/releases/download/v1.3.0/WowForeverRaidAudit.exe",
   "items_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_items.tsv",
   "enchants_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_enchants.tsv",
   "consumes_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_consumes.tsv"
