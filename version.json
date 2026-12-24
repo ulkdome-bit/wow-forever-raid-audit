@@ -1,7 +1,7 @@
 {
-  "version": "2.0.1",
-  "notes": "v2.0.1 WCL Import Accuracy & Split-Merge Precision Fixes: (1) Exact Class & Spec/Role tagging on WCL imports via #ACTOR_CLASS + stripping '(Rank N)' from WCL spell names (zero 'Unknown' classes, accurate defensive detection); (2) Added all Weapon Oil tempEnchants (Wizard Oil, Lesser Mana Oil, Shadow Oil, etc.) with accurate 5-charge pricing; (3) Death-aware & duration-aware out-of-combat Flask/Elixir/Juju/Firewater/Rumsey refresh tracking on WCL imports; (4) Space-vs-hyphen player name normalization ('Xz-Zx' == 'Xz Zx') for rock-solid Local + WCL split merging and 20-man duplicate skipping.",
-  "exe_url": "https://github.com/ulkdome-bit/wow-forever-raid-audit/releases/download/v2.0.1/WowForeverRaidAudit.exe",
+  "version": "2.1.0",
+  "notes": "v2.1.0 Undermine Exchange API Live Pricing: (1) Added Undermine Exchange API as a first-class alternative pricing source alongside local Auctionator.lua—supports all WoW Forever regions (usf/euf/twf/krf) and rulesets (pvp-horde, etc.) using Blizzard official hourly snapshots; (2) Clean 2-button source toggle & live 'Test & Refresh Now' button inside Settings; (3) Smart 45-minute local disk cache + gzip compression (only 3 pts/call out of 3,000/hr free) and automatic fallback when Auctionator.lua isn't installed.",
+  "exe_url": "https://github.com/ulkdome-bit/wow-forever-raid-audit/releases/download/v2.1.0/WowForeverRaidAudit.exe",
   "items_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_items.tsv",
   "enchants_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_enchants.tsv",
   "consumes_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_consumes.tsv"

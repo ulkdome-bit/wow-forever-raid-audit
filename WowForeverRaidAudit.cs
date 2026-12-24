@@ -2689,7 +2689,7 @@ public class UpdateInfo {
 }
 
 public static class AppUpdater {
-    public const string AppVersion = "2.0.1";
+    public const string AppVersion = "2.1.0";
     public const string RepoSlug   = "ulkdome-bit/wow-forever-raid-audit";
     public const string Branch     = "main";
 
@@ -2951,6 +2951,181 @@ public static class InGameAddonSync {
         File.Copy(tmpPath, livePath, true);
         try { File.Delete(tmpPath); } catch { }
         return livePath;
+    }
+}
+
+public class UnderminePriceResult {
+    public Dictionary<string, AuctionatorEntry> Prices = new Dictionary<string, AuctionatorEntry>();
+    public string SnapshotIso = "";
+    public string LocalSnapshotLabel = "";
+    public bool FromCache = false;
+    public string Region = "usf";
+    public string Ruleset = "pvp-horde";
+}
+
+public static class UndermineExchangeClient {
+    private static string ConfigPath { get { return Path.Combine(LocalGameData.AppDir, "undermine_config.ini"); } }
+    private static readonly Regex rxItemEntry = new Regex("\"(\\d+)\"\\s*:\\s*\\{[^{}]*?\"price\"\\s*:\\s*(\\d+)[^{}]*?\"quantity\"\\s*:\\s*(\\d+)", RegexOptions.Compiled);
+    private static readonly Regex rxSnapshot = new Regex("\"snapshot\"\\s*:\\s*\"([^\"]+)\"", RegexOptions.Compiled);
+    private static readonly Regex rxLastUpd = new Regex("\"lastUpdated\"\\s*:\\s*\"([^\"]+)\"", RegexOptions.Compiled);
+
+    public static readonly string[] ForeverRegions = new string[] { "usf", "euf", "twf", "krf" };
+    public static readonly string[] ForeverRulesets = new string[] {
+        "pvp-horde", "pvp-alliance", "pve-horde", "pve-alliance",
+        "rp-horde", "rp-alliance", "rppvp-horde", "rppvp-alliance",
+        "pvp-neutral", "pve-neutral"
+    };
+
+    public static void LoadConfig(out string pricingSource, out string apiKey, out string region, out string ruleset) {
+        pricingSource = "Auctionator";
+        apiKey = "";
+        region = "usf";
+        ruleset = "pvp-horde";
+        try {
+            if (!File.Exists(ConfigPath)) return;
+            foreach (var raw in File.ReadAllLines(ConfigPath, Encoding.UTF8)) {
+                int eq = raw.IndexOf('=');
+                if (eq <= 0) continue;
+                string k = raw.Substring(0, eq).Trim().ToLowerInvariant();
+                string v = raw.Substring(eq + 1).Trim();
+                if (k == "pricing_source" && !string.IsNullOrEmpty(v)) pricingSource = v;
+                else if (k == "api_key") apiKey = v;
+                else if (k == "region" && !string.IsNullOrEmpty(v)) region = v.ToLowerInvariant();
+                else if (k == "ruleset" && !string.IsNullOrEmpty(v)) ruleset = v.ToLowerInvariant();
+            }
+        } catch { }
+    }
+
+    public static void SaveConfig(string pricingSource, string apiKey, string region, string ruleset) {
+        try {
+            var sb = new StringBuilder();
+            sb.AppendLine("pricing_source=" + (string.IsNullOrEmpty(pricingSource) ? "Auctionator" : pricingSource.Trim()));
+            sb.AppendLine("api_key=" + (apiKey ?? "").Trim());
+            sb.AppendLine("region=" + (string.IsNullOrEmpty(region) ? "usf" : region.Trim().ToLowerInvariant()));
+            sb.AppendLine("ruleset=" + (string.IsNullOrEmpty(ruleset) ? "pvp-horde" : ruleset.Trim().ToLowerInvariant()));
+            File.WriteAllText(ConfigPath, sb.ToString(), Encoding.UTF8);
+        } catch { }
+    }
+
+    public static string GetCachePath(string region, string ruleset) {
+        string r = string.IsNullOrEmpty(region) ? "usf" : Regex.Replace(region.ToLowerInvariant(), "[^a-z0-9_-]", "");
+        string s = string.IsNullOrEmpty(ruleset) ? "pvp-horde" : Regex.Replace(ruleset.ToLowerInvariant(), "[^a-z0-9_-]", "");
+        return Path.Combine(LocalGameData.AppDir, "undermine_cache_" + r + "_" + s + ".json");
+    }
+
+    public static UnderminePriceResult FetchOrLoadPrices(string apiKey, string region, string ruleset, bool forceRefresh) {
+        region = string.IsNullOrEmpty(region) ? "usf" : region.Trim().ToLowerInvariant();
+        ruleset = string.IsNullOrEmpty(ruleset) ? "pvp-horde" : ruleset.Trim().ToLowerInvariant();
+        string cachePath = GetCachePath(region, ruleset);
+
+        // Use fresh local disk cache (< 45 minutes old) unless caller explicitly requested refresh
+        if (!forceRefresh && File.Exists(cachePath)) {
+            try {
+                var fi = new FileInfo(cachePath);
+                if (fi.Length > 100 && (DateTime.UtcNow - fi.LastWriteTimeUtc).TotalMinutes < 45.0) {
+                    string cachedJson = File.ReadAllText(cachePath, Encoding.UTF8);
+                    var parsed = ParseItemsJson(cachedJson, region, ruleset, true);
+                    if (parsed.Prices.Count > 0) return parsed;
+                }
+            } catch { }
+        }
+
+        if (string.IsNullOrWhiteSpace(apiKey)) {
+            throw new Exception("Undermine Exchange API key is missing. Open Settings to paste your free personal key from api.undermine.exchange.");
+        }
+
+        ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+        string url = string.Format("https://api.undermine.exchange/v1/realm/{0}/{1}/items.json", region, ruleset);
+        try {
+            var req = (HttpWebRequest)WebRequest.Create(url);
+            req.Method = "GET";
+            req.AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate;
+            req.Headers["Authorization"] = "ApiKey " + apiKey.Trim();
+            req.UserAgent = "WowForeverRaidAudit/" + AppUpdater.AppVersion;
+            req.Timeout = 25000;
+            req.ReadWriteTimeout = 25000;
+
+            string json;
+            using (var resp = (HttpWebResponse)req.GetResponse())
+            using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8)) {
+                json = sr.ReadToEnd();
+            }
+
+            var result = ParseItemsJson(json, region, ruleset, false);
+            if (result.Prices.Count == 0) {
+                throw new Exception("Undermine Exchange returned 0 items for " + region + "/" + ruleset + ". Verify the Region & Ruleset slug.");
+            }
+            try { File.WriteAllText(cachePath, json, Encoding.UTF8); } catch { }
+            return result;
+        } catch (WebException wex) {
+            int code = 0;
+            try {
+                var hr = wex.Response as HttpWebResponse;
+                if (hr != null) code = (int)hr.StatusCode;
+            } catch { }
+
+            // On transient error / 429 rate-limit, gracefully fall back to any existing disk cache
+            if (code != 401 && code != 403 && !forceRefresh && File.Exists(cachePath)) {
+                try {
+                    string cachedJson = File.ReadAllText(cachePath, Encoding.UTF8);
+                    var fallback = ParseItemsJson(cachedJson, region, ruleset, true);
+                    if (fallback.Prices.Count > 0) return fallback;
+                } catch { }
+            }
+
+            if (code == 401 || code == 403) {
+                throw new Exception("Undermine Exchange rejected your API key (HTTP " + code + "). Sign in with Patreon at https://api.undermine.exchange/ and paste your personal key.");
+            }
+            if (code == 404) {
+                throw new Exception("Undermine Exchange realm/ruleset '" + region + "/" + ruleset + "' was not found (HTTP 404).");
+            }
+            if (code == 429) {
+                throw new Exception("Undermine Exchange hourly quota limit reached (HTTP 429). Wait a few minutes or switch back to local Auctionator.lua.");
+            }
+            throw new Exception("Undermine Exchange request failed: " + wex.Message);
+        }
+    }
+
+    public static UnderminePriceResult ParseItemsJson(string json, string region, string ruleset, bool fromCache) {
+        var res = new UnderminePriceResult { Region = region, Ruleset = ruleset, FromCache = fromCache };
+        if (string.IsNullOrEmpty(json)) return res;
+
+        var mSnap = rxSnapshot.Match(json);
+        if (!mSnap.Success) mSnap = rxLastUpd.Match(json);
+        if (mSnap.Success) {
+            res.SnapshotIso = mSnap.Groups[1].Value;
+            DateTime dtUtc;
+            if (DateTime.TryParse(res.SnapshotIso, System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out dtUtc)) {
+                res.LocalSnapshotLabel = dtUtc.ToLocalTime().ToString("MMM d h:mm tt");
+            } else {
+                res.LocalSnapshotLabel = res.SnapshotIso;
+            }
+        }
+
+        int todayDay = Math.Max(1, (int)(DateTime.UtcNow - new DateTime(2020, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalDays + 1);
+        int itemsIdx = json.IndexOf("\"items\"", StringComparison.Ordinal);
+        string scanStr = itemsIdx >= 0 ? json.Substring(itemsIdx) : json;
+
+        foreach (Match m in rxItemEntry.Matches(scanStr)) {
+            string id = m.Groups[1].Value;
+            long price;
+            long qty;
+            if (!long.TryParse(m.Groups[2].Value, out price) || price <= 0) continue;
+            long.TryParse(m.Groups[3].Value, out qty);
+
+            var entry = new AuctionatorEntry {
+                Key = id,
+                LatestMin = price,
+                LatestDay = todayDay,
+                LatestAvail = qty
+            };
+            entry.Low[todayDay] = price;
+            entry.High[todayDay] = price;
+            entry.Avail[todayDay] = qty;
+            res.Prices[id] = entry;
+        }
+        return res;
     }
 }
 
@@ -4109,21 +4284,33 @@ public static class UiTheme {
 }
 
 public class SettingsDialog : Form {
+    public string PricingSource { get; private set; }
     public string AuctionatorPath { get; private set; }
     public int SelectedPriceDayIndex { get; private set; }
+    public string UndermineApiKey { get; private set; }
+    public string UndermineRegion { get; private set; }
+    public string UndermineRuleset { get; private set; }
+    public bool RequestedUndermineRefresh { get; private set; }
+    public UnderminePriceResult TestedUndermineResult { get; private set; }
     public string AmmoMode { get; private set; }
     public bool DemonicAsDark { get; private set; }
     public bool HideArrowType { get; private set; }
     public bool RequestedSyncDb { get; private set; }
     public bool RequestedUpdateCheck { get; private set; }
 
-    private TextBox txtAuc;
-    private ComboBox cbPriceDay, cbAmmo;
+    private Button btnSrcAuc, btnSrcUnd, btnTestUnd;
+    private Panel panelAuc, panelUnd;
+    private TextBox txtAuc, txtUndKey;
+    private ComboBox cbPriceDay, cbUndRegion, cbUndRuleset, cbAmmo;
+    private Label lblUndStatus;
     private CheckBox chkDem, chkHideArr;
+    private bool useUndermine = false;
 
-    public SettingsDialog(string aucPath, List<string> priceDays, int priceIdx, string ammoMode, bool demDark, bool hideArrow) {
+    public SettingsDialog(string pricingSource, string aucPath, List<string> priceDays, int priceIdx,
+                          string undKey, string undRegion, string undRuleset, string undStatusText,
+                          string ammoMode, bool demDark, bool hideArrow) {
         Text = "Settings & Pricing";
-        Size = new Size(560, 415);
+        Size = new Size(572, 496);
         FormBorderStyle = FormBorderStyle.FixedDialog;
         MaximizeBox = false;
         MinimizeBox = false;
@@ -4133,62 +4320,162 @@ public class SettingsDialog : Form {
         Font = new Font("Segoe UI", 9.5f);
         HandleCreated += (s, e) => UiTheme.EnableDarkTitleBar(Handle);
 
+        PricingSource = string.Equals(pricingSource, "Undermine", StringComparison.OrdinalIgnoreCase) ? "Undermine" : "Auctionator";
+        useUndermine = (PricingSource == "Undermine");
         AuctionatorPath = aucPath;
         SelectedPriceDayIndex = priceIdx;
+        UndermineApiKey = undKey ?? "";
+        UndermineRegion = string.IsNullOrEmpty(undRegion) ? "usf" : undRegion;
+        UndermineRuleset = string.IsNullOrEmpty(undRuleset) ? "pvp-horde" : undRuleset;
         AmmoMode = ammoMode;
         DemonicAsDark = demDark;
         HideArrowType = hideArrow;
 
         var topLine = new Panel { Dock = DockStyle.Top, Height = 3, BackColor = UiTheme.Gold };
-        var lblTitle = new Label { Text = "SETTINGS & PRICING", Left = 20, Top = 16, AutoSize = true, ForeColor = UiTheme.Gold, Font = new Font("Segoe UI", 11f, FontStyle.Bold), UseMnemonic = false };
-        var lblSub = new Label { Text = "Rarely-changed configuration kept out of your main raid view.", Left = 20, Top = 40, Width = 500, ForeColor = UiTheme.TextSecondary, Font = new Font("Segoe UI", 8.5f), UseMnemonic = false };
+        var lblTitle = new Label { Text = "SETTINGS & PRICING", Left = 20, Top = 14, AutoSize = true, ForeColor = UiTheme.Gold, Font = new Font("Segoe UI", 11f, FontStyle.Bold), UseMnemonic = false };
+        var lblSub = new Label { Text = "Choose Local Auctionator.lua or Live Hourly Undermine Exchange API pricing.", Left = 20, Top = 38, Width = 520, ForeColor = UiTheme.TextSecondary, Font = new Font("Segoe UI", 8.5f), UseMnemonic = false };
 
-        var lAuc = new Label { Text = "Auctionator.lua (Live AH Prices)", Left = 20, Top = 74, AutoSize = true, ForeColor = UiTheme.TextSecondary, Font = new Font("Segoe UI", 9f, FontStyle.Bold) };
-        txtAuc = new TextBox { Left = 20, Top = 96, Width = 422, Text = aucPath ?? "", BackColor = UiTheme.InputBg, ForeColor = UiTheme.TextPrimary, BorderStyle = BorderStyle.FixedSingle };
-        var btnBrowse = MakeBtn("Browse...", 448, 95, 78, 25);
+        // 2-Button Pricing Source Toggle
+        btnSrcAuc = MakeBtn("Local Auctionator.lua", 20, 66, 254, 34);
+        btnSrcAuc.Click += (s, e) => { useUndermine = false; ApplySourceLayout(); };
+
+        btnSrcUnd = MakeBtn("Undermine Exchange API (Live Hourly)", 282, 66, 254, 34);
+        btnSrcUnd.Click += (s, e) => { useUndermine = true; ApplySourceLayout(); };
+
+        // --- Panel A: Local Auctionator.lua ---
+        panelAuc = new Panel { Left = 20, Top = 108, Width = 516, Height = 128, BackColor = Color.Transparent };
+        var lAuc = new Label { Text = "Auctionator.lua File (SavedVariables):", Left = 0, Top = 4, AutoSize = true, ForeColor = UiTheme.TextSecondary, Font = new Font("Segoe UI", 8.8f, FontStyle.Bold) };
+        txtAuc = new TextBox { Left = 0, Top = 25, Width = 432, Text = aucPath ?? "", BackColor = UiTheme.InputBg, ForeColor = UiTheme.TextPrimary, BorderStyle = BorderStyle.FixedSingle };
+        var btnBrowse = MakeBtn("Browse...", 438, 24, 78, 25);
         btnBrowse.Click += (s, e) => {
             using (var dlg = new OpenFileDialog { Filter = "Auctionator.lua|Auctionator.lua|Lua Files (*.lua)|*.lua" }) {
                 if (File.Exists(txtAuc.Text)) dlg.InitialDirectory = Path.GetDirectoryName(txtAuc.Text);
                 if (dlg.ShowDialog(this) == DialogResult.OK) txtAuc.Text = dlg.FileName;
             }
         };
-
-        var lDay = new Label { Text = "Pricing Snapshot:", Left = 20, Top = 136, AutoSize = true, ForeColor = UiTheme.TextSecondary, Font = new Font("Segoe UI", 9f, FontStyle.Bold) };
-        cbPriceDay = new ComboBox { Left = 20, Top = 158, Width = 240, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = UiTheme.InputBg, ForeColor = UiTheme.TextPrimary, FlatStyle = FlatStyle.Flat };
+        var lDay = new Label { Text = "Auctionator Price Day:", Left = 0, Top = 62, AutoSize = true, ForeColor = UiTheme.TextSecondary, Font = new Font("Segoe UI", 8.8f, FontStyle.Bold) };
+        cbPriceDay = new ComboBox { Left = 0, Top = 83, Width = 250, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = UiTheme.InputBg, ForeColor = UiTheme.TextPrimary, FlatStyle = FlatStyle.Flat };
         UiTheme.StyleDarkCombo(cbPriceDay);
         foreach (var d in priceDays) cbPriceDay.Items.Add(d);
         if (priceIdx >= 0 && priceIdx < cbPriceDay.Items.Count) cbPriceDay.SelectedIndex = priceIdx;
         else if (cbPriceDay.Items.Count > 0) cbPriceDay.SelectedIndex = 0;
+        var lAucHint = new Label { Text = "Uses your in-game Auctionator full scan (/reload to update).", Left = 264, Top = 86, Width = 250, ForeColor = UiTheme.TextMuted, Font = new Font("Segoe UI", 8.0f), UseMnemonic = false };
+        panelAuc.Controls.AddRange(new Control[] { lAuc, txtAuc, btnBrowse, lDay, cbPriceDay, lAucHint });
 
-        var lAmmo = new Label { Text = "Hunter Ammo Pricing:", Left = 286, Top = 136, AutoSize = true, ForeColor = UiTheme.TextSecondary, Font = new Font("Segoe UI", 9f, FontStyle.Bold) };
-        cbAmmo = new ComboBox { Left = 286, Top = 158, Width = 240, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = UiTheme.InputBg, ForeColor = UiTheme.TextPrimary, FlatStyle = FlatStyle.Flat };
+        // --- Panel B: Undermine Exchange API ---
+        panelUnd = new Panel { Left = 20, Top = 108, Width = 516, Height = 128, BackColor = Color.Transparent };
+        var lUndKey = new Label { Text = "Personal API Key (saved locally in undermine_config.ini):", Left = 0, Top = 4, AutoSize = true, ForeColor = UiTheme.TextSecondary, Font = new Font("Segoe UI", 8.8f, FontStyle.Bold) };
+        var lnkUnd = new LinkLabel { Text = "Get Free Key (Patreon Login)", Left = 352, Top = 4, AutoSize = true, LinkColor = UiTheme.Sky, ActiveLinkColor = UiTheme.Gold, Font = new Font("Segoe UI", 8.3f, FontStyle.Bold) };
+        lnkUnd.LinkClicked += (s, e) => { try { Process.Start("https://api.undermine.exchange/"); } catch { } };
+        txtUndKey = new TextBox { Left = 0, Top = 25, Width = 516, Text = UndermineApiKey, BackColor = UiTheme.InputBg, ForeColor = UiTheme.TextPrimary, BorderStyle = BorderStyle.FixedSingle, UseSystemPasswordChar = true };
+
+        var lReg = new Label { Text = "Region:", Left = 0, Top = 56, AutoSize = true, ForeColor = UiTheme.TextSecondary, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold) };
+        cbUndRegion = new ComboBox { Left = 0, Top = 75, Width = 104, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = UiTheme.InputBg, ForeColor = UiTheme.TextPrimary, FlatStyle = FlatStyle.Flat };
+        UiTheme.StyleDarkCombo(cbUndRegion);
+        cbUndRegion.Items.AddRange(UndermineExchangeClient.ForeverRegions);
+        int ri = cbUndRegion.Items.IndexOf(UndermineRegion);
+        cbUndRegion.SelectedIndex = ri >= 0 ? ri : 0;
+
+        var lRul = new Label { Text = "Ruleset / Faction:", Left = 114, Top = 56, AutoSize = true, ForeColor = UiTheme.TextSecondary, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold) };
+        cbUndRuleset = new ComboBox { Left = 114, Top = 75, Width = 224, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = UiTheme.InputBg, ForeColor = UiTheme.TextPrimary, FlatStyle = FlatStyle.Flat };
+        UiTheme.StyleDarkCombo(cbUndRuleset);
+        cbUndRuleset.Items.AddRange(UndermineExchangeClient.ForeverRulesets);
+        int rui = cbUndRuleset.Items.IndexOf(UndermineRuleset);
+        cbUndRuleset.SelectedIndex = rui >= 0 ? rui : 0;
+
+        btnTestUnd = MakeBtn("Test & Refresh Now", 348, 74, 168, 26);
+        btnTestUnd.BackColor = Color.FromArgb(26, 48, 76);
+        btnTestUnd.FlatAppearance.BorderColor = UiTheme.Sky;
+        btnTestUnd.Font = new Font("Segoe UI", 8.6f, FontStyle.Bold);
+        btnTestUnd.Click += async (s, e) => await TestUndermineAsync();
+
+        lblUndStatus = new Label {
+            Text = string.IsNullOrEmpty(undStatusText) ? "Blizzard hourly snapshots \u2022 3 pts/call (3,000/hr free) \u2022 cached 45m locally." : undStatusText,
+            Left = 0, Top = 106, Width = 516, Height = 18,
+            ForeColor = string.IsNullOrEmpty(undStatusText) ? UiTheme.TextMuted : UiTheme.Emerald,
+            Font = new Font("Segoe UI", 8.1f), AutoEllipsis = true, UseMnemonic = false
+        };
+        panelUnd.Controls.AddRange(new Control[] { lUndKey, lnkUnd, txtUndKey, lReg, cbUndRegion, lRul, cbUndRuleset, btnTestUnd, lblUndStatus });
+
+        // --- Shared Audit Options ---
+        var div1 = new Panel { Left = 20, Top = 242, Width = 516, Height = 1, BackColor = UiTheme.Border };
+
+        var lAmmo = new Label { Text = "Hunter Ammo Pricing:", Left = 20, Top = 254, AutoSize = true, ForeColor = UiTheme.TextSecondary, Font = new Font("Segoe UI", 8.8f, FontStyle.Bold) };
+        cbAmmo = new ComboBox { Left = 164, Top = 251, Width = 170, DropDownStyle = ComboBoxStyle.DropDownList, BackColor = UiTheme.InputBg, ForeColor = UiTheme.TextPrimary, FlatStyle = FlatStyle.Flat };
         UiTheme.StyleDarkCombo(cbAmmo);
         cbAmmo.Items.AddRange(new object[] { "Thorium", "Swiftfeather", "None" });
         int ai = cbAmmo.Items.IndexOf(ammoMode);
         cbAmmo.SelectedIndex = ai >= 0 ? ai : 0;
 
-        chkDem = new CheckBox { Text = "Price Demonic Runes equal to Dark Runes (recommended)", Left = 20, Top = 202, Width = 480, Checked = demDark, ForeColor = UiTheme.TextPrimary, UseMnemonic = false };
-        chkHideArr = new CheckBox { Text = "Label Hunter ammo neutrally as 'Ammo' in exports", Left = 20, Top = 230, Width = 480, Checked = hideArrow, ForeColor = UiTheme.TextSecondary, UseMnemonic = false };
+        chkDem = new CheckBox { Text = "Price Demonic Runes equal to Dark Runes (recommended)", Left = 20, Top = 288, Width = 490, Checked = demDark, ForeColor = UiTheme.TextPrimary, UseMnemonic = false };
+        chkHideArr = new CheckBox { Text = "Label Hunter ammo neutrally as 'Ammo' in exports", Left = 20, Top = 314, Width = 490, Checked = hideArrow, ForeColor = UiTheme.TextSecondary, UseMnemonic = false };
 
-        var div = new Panel { Left = 20, Top = 268, Width = 506, Height = 1, BackColor = UiTheme.Border };
-        var lTools = new Label { Text = "Maintenance Tools:", Left = 20, Top = 282, AutoSize = true, ForeColor = UiTheme.TextSecondary, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold) };
+        var div2 = new Panel { Left = 20, Top = 348, Width = 516, Height = 1, BackColor = UiTheme.Border };
+        var lTools = new Label { Text = "Maintenance Tools:", Left = 20, Top = 360, AutoSize = true, ForeColor = UiTheme.TextSecondary, Font = new Font("Segoe UI", 8.5f, FontStyle.Bold) };
 
-        var btnSync = MakeBtn("Sync DB2 Names (wago.tools)", 20, 304, 210, 30);
+        var btnSync = MakeBtn("Sync DB2 Names (wago.tools)", 20, 382, 214, 30);
         btnSync.Click += (s, e) => { RequestedSyncDb = true; ApplyAndClose(); };
 
-        var btnUpd = MakeBtn("Check GitHub Updates", 240, 304, 170, 30);
+        var btnUpd = MakeBtn("Check GitHub Updates", 242, 382, 174, 30);
         btnUpd.Click += (s, e) => { RequestedUpdateCheck = true; ApplyAndClose(); };
 
-        var btnSave = MakeBtn("Save & Apply", 336, 344, 114, 32);
+        var btnSave = MakeBtn("Save & Apply", 346, 420, 114, 32);
         btnSave.BackColor = UiTheme.EmeraldBtn;
         btnSave.FlatAppearance.BorderColor = UiTheme.Emerald;
         btnSave.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
         btnSave.Click += (s, e) => ApplyAndClose();
 
-        var btnCancel = MakeBtn("Cancel", 456, 344, 70, 32);
+        var btnCancel = MakeBtn("Cancel", 466, 420, 70, 32);
         btnCancel.Click += (s, e) => { DialogResult = DialogResult.Cancel; Close(); };
 
-        Controls.AddRange(new Control[] { topLine, lblTitle, lblSub, lAuc, txtAuc, btnBrowse, lDay, cbPriceDay, lAmmo, cbAmmo, chkDem, chkHideArr, div, lTools, btnSync, btnUpd, btnSave, btnCancel });
+        Controls.AddRange(new Control[] {
+            topLine, lblTitle, lblSub, btnSrcAuc, btnSrcUnd, panelAuc, panelUnd,
+            div1, lAmmo, cbAmmo, chkDem, chkHideArr, div2, lTools, btnSync, btnUpd, btnSave, btnCancel
+        });
+        ApplySourceLayout();
+    }
+
+    private void StyleToggle(Button b, bool active) {
+        b.BackColor = active ? Color.FromArgb(30, 54, 84) : UiTheme.Surface;
+        b.ForeColor = active ? UiTheme.Gold : UiTheme.TextSecondary;
+        b.Font = new Font("Segoe UI", 9.0f, active ? FontStyle.Bold : FontStyle.Regular);
+        b.FlatAppearance.BorderColor = active ? UiTheme.Gold : UiTheme.Border;
+    }
+
+    private void ApplySourceLayout() {
+        StyleToggle(btnSrcAuc, !useUndermine);
+        StyleToggle(btnSrcUnd, useUndermine);
+        panelAuc.Visible = !useUndermine;
+        panelUnd.Visible = useUndermine;
+    }
+
+    private async Task TestUndermineAsync() {
+        string key = txtUndKey.Text.Trim();
+        string reg = cbUndRegion.SelectedItem != null ? cbUndRegion.SelectedItem.ToString() : "usf";
+        string rul = cbUndRuleset.SelectedItem != null ? cbUndRuleset.SelectedItem.ToString() : "pvp-horde";
+        if (string.IsNullOrEmpty(key)) {
+            lblUndStatus.ForeColor = UiTheme.Amber;
+            lblUndStatus.Text = "Paste your personal Undermine API key first (free Patreon login).";
+            return;
+        }
+        btnTestUnd.Enabled = false;
+        lblUndStatus.ForeColor = UiTheme.Sky;
+        lblUndStatus.Text = string.Format("Fetching live {0}/{1} prices from api.undermine.exchange...", reg, rul);
+        try {
+            var sw = Stopwatch.StartNew();
+            var res = await Task.Run(() => UndermineExchangeClient.FetchOrLoadPrices(key, reg, rul, true));
+            sw.Stop();
+            TestedUndermineResult = res;
+            RequestedUndermineRefresh = true;
+            lblUndStatus.ForeColor = UiTheme.Emerald;
+            lblUndStatus.Text = string.Format("\u2713 Loaded {0:N0} items in {1}ms  \u2022  Snapshot: {2}",
+                res.Prices.Count, sw.ElapsedMilliseconds, string.IsNullOrEmpty(res.LocalSnapshotLabel) ? "Live" : res.LocalSnapshotLabel);
+        } catch (Exception ex) {
+            lblUndStatus.ForeColor = UiTheme.Coral;
+            lblUndStatus.Text = ex.Message;
+        } finally {
+            btnTestUnd.Enabled = true;
+        }
     }
 
     private Button MakeBtn(string text, int x, int y, int w, int h) {
@@ -4199,8 +4486,12 @@ public class SettingsDialog : Form {
     }
 
     private void ApplyAndClose() {
+        PricingSource = useUndermine ? "Undermine" : "Auctionator";
         AuctionatorPath = txtAuc.Text.Trim();
         SelectedPriceDayIndex = Math.Max(0, cbPriceDay.SelectedIndex);
+        UndermineApiKey = txtUndKey.Text.Trim();
+        UndermineRegion = cbUndRegion.SelectedItem != null ? cbUndRegion.SelectedItem.ToString() : "usf";
+        UndermineRuleset = cbUndRuleset.SelectedItem != null ? cbUndRuleset.SelectedItem.ToString() : "pvp-horde";
         AmmoMode = cbAmmo.SelectedItem != null ? cbAmmo.SelectedItem.ToString() : "Thorium";
         DemonicAsDark = chkDem.Checked;
         HideArrowType = chkHideArr.Checked;
@@ -4828,7 +5119,12 @@ public class MainForm : Form {
     private Button btnCopyCardImg, btnSaveCardImg, btnCopyPlayer;
 
     // Persisted Settings
+    private string pricingSource = "Auctionator";
     private string auctionatorPath = "";
+    private string undermineApiKey = "";
+    private string undermineRegion = "usf";
+    private string undermineRuleset = "pvp-horde";
+    private string undermineSnapshotLabel = "";
     private List<string> priceDayLabels = new List<string> { "Latest Live Scan" };
     private int selectedPriceDayIdx = 0;
     private string ammoMode = "Thorium";
@@ -4872,7 +5168,9 @@ public class MainForm : Form {
             var _upd = CheckForUpdatesAsync(true);
             // Auto-load the newest non-empty raid automatically so non-sweats immediately see live insights!
             string lp = GetSelectedLogPath();
-            if (!string.IsNullOrEmpty(lp) && File.Exists(lp) && !string.IsNullOrEmpty(auctionatorPath) && File.Exists(auctionatorPath)) {
+            bool hasPriceSource = (pricingSource == "Undermine" && !string.IsNullOrWhiteSpace(undermineApiKey))
+                || (!string.IsNullOrEmpty(auctionatorPath) && File.Exists(auctionatorPath));
+            if (!string.IsNullOrEmpty(lp) && File.Exists(lp) && hasPriceSource) {
                 await RunAuditAsync();
             }
         };
@@ -5418,15 +5716,41 @@ public class MainForm : Form {
     }
 
     private async void OpenSettingsModal() {
-        using (var dlg = new SettingsDialog(auctionatorPath, priceDayLabels, selectedPriceDayIdx, ammoMode, demonicAsDark, hideArrowType)) {
+        string undHint = !string.IsNullOrEmpty(undermineSnapshotLabel)
+            ? string.Format("\u2713 Last synced ({0}/{1}): {2}", undermineRegion, undermineRuleset, undermineSnapshotLabel)
+            : "";
+        using (var dlg = new SettingsDialog(pricingSource, auctionatorPath, priceDayLabels, selectedPriceDayIdx,
+                                            undermineApiKey, undermineRegion, undermineRuleset, undHint,
+                                            ammoMode, demonicAsDark, hideArrowType)) {
             if (dlg.ShowDialog(this) == DialogResult.OK) {
+                bool srcChanged = !string.Equals(pricingSource, dlg.PricingSource, StringComparison.OrdinalIgnoreCase);
                 bool aucChanged = !string.Equals(auctionatorPath, dlg.AuctionatorPath, StringComparison.OrdinalIgnoreCase);
+                bool undChanged = !string.Equals(undermineApiKey, dlg.UndermineApiKey, StringComparison.Ordinal)
+                    || !string.Equals(undermineRegion, dlg.UndermineRegion, StringComparison.OrdinalIgnoreCase)
+                    || !string.Equals(undermineRuleset, dlg.UndermineRuleset, StringComparison.OrdinalIgnoreCase);
+
+                pricingSource = dlg.PricingSource;
                 auctionatorPath = dlg.AuctionatorPath;
                 selectedPriceDayIdx = dlg.SelectedPriceDayIndex;
+                undermineApiKey = dlg.UndermineApiKey;
+                undermineRegion = dlg.UndermineRegion;
+                undermineRuleset = dlg.UndermineRuleset;
                 ammoMode = dlg.AmmoMode;
                 demonicAsDark = dlg.DemonicAsDark;
                 hideArrowType = dlg.HideArrowType;
-                if (aucChanged) { cachedPrices = null; LoadPriceDays(); }
+
+                UndermineExchangeClient.SaveConfig(pricingSource, undermineApiKey, undermineRegion, undermineRuleset);
+
+                if (dlg.TestedUndermineResult != null && pricingSource == "Undermine") {
+                    cachedPrices = dlg.TestedUndermineResult.Prices;
+                    cachedAucPath = "UNDERMINE:" + undermineRegion + "/" + undermineRuleset;
+                    undermineSnapshotLabel = dlg.TestedUndermineResult.LocalSnapshotLabel;
+                } else if (srcChanged || aucChanged || undChanged || dlg.RequestedUndermineRefresh) {
+                    cachedPrices = null;
+                    cachedAucPath = "";
+                    if (pricingSource == "Auctionator") LoadPriceDays();
+                }
+
                 if (dlg.RequestedSyncDb) { await SyncDbAsync(); return; }
                 if (dlg.RequestedUpdateCheck) { await CheckForUpdatesAsync(false); return; }
                 if (lastSummary != null) await RunAuditAsync();
@@ -5435,6 +5759,7 @@ public class MainForm : Form {
     }
 
     private void PopulateDefaults() {
+        UndermineExchangeClient.LoadConfig(out pricingSource, out undermineApiKey, out undermineRegion, out undermineRuleset);
         string root = LocalGameData.FindWowForeverRoot();
         var allLogFiles = new List<FileInfo>();
         if (Directory.Exists(WarcraftLogsImporter.ImportsDir)) {
@@ -5458,9 +5783,16 @@ public class MainForm : Form {
                         if (File.Exists(cand)) accountAucs.Add(new FileInfo(cand));
                     }
                     var best = accountAucs.OrderByDescending(fi => fi.Length).ThenByDescending(fi => fi.LastWriteTime).FirstOrDefault();
-                    if (best != null) { auctionatorPath = best.FullName; LoadPriceDays(); }
+                    if (best != null) {
+                        auctionatorPath = best.FullName;
+                        if (pricingSource != "Undermine") LoadPriceDays();
+                    }
                 } catch { }
             }
+        }
+        // Smart auto-fallback: if Auctionator.lua wasn't found locally but user saved an Undermine API key, use Undermine!
+        if (string.IsNullOrEmpty(auctionatorPath) && !string.IsNullOrWhiteSpace(undermineApiKey)) {
+            pricingSource = "Undermine";
         }
     }
 
@@ -5492,10 +5824,16 @@ public class MainForm : Form {
     }
 
     private string CurrentPricingLabel() {
+        if (pricingSource == "Undermine") {
+            if (!string.IsNullOrEmpty(undermineSnapshotLabel))
+                return string.Format("Undermine ({0})", undermineSnapshotLabel);
+            return string.Format("Undermine ({0}/{1})", undermineRegion, undermineRuleset);
+        }
         return (selectedPriceDayIdx >= 0 && selectedPriceDayIdx < priceDayLabels.Count) ? priceDayLabels[selectedPriceDayIdx] : "Latest Live Scan";
     }
 
     private int CurrentPriceDayInt() {
+        if (pricingSource == "Undermine") return 0;
         if (selectedPriceDayIdx <= 0 || selectedPriceDayIdx >= priceDayLabels.Count) return 0;
         string s = priceDayLabels[selectedPriceDayIdx];
         int sp = s.IndexOf(' ');
@@ -5507,19 +5845,34 @@ public class MainForm : Form {
     private async Task RunAuditAsync() {
         string logPath = GetSelectedLogPath();
         string aucPath = auctionatorPath;
+        bool useUnd = (pricingSource == "Undermine");
         if (string.IsNullOrEmpty(logPath) || !File.Exists(logPath)) { MessageBox.Show("Select a combat log first.", "Missing Log"); return; }
-        if (string.IsNullOrEmpty(aucPath) || !File.Exists(aucPath)) { OpenSettingsModal(); return; }
+        if (useUnd && string.IsNullOrWhiteSpace(undermineApiKey)) { OpenSettingsModal(); return; }
+        if (!useUnd && (string.IsNullOrEmpty(aucPath) || !File.Exists(aucPath))) { OpenSettingsModal(); return; }
 
         string zoneMode = cbZone.SelectedIndex == 1 ? "Hyjal" : cbZone.SelectedIndex == 2 ? "Barrow" : cbZone.SelectedIndex == 3 ? "Onyxia" : "All";
         int priceDay = CurrentPriceDayInt();
+        string undKey = undermineApiKey;
+        string undReg = undermineRegion;
+        string undRul = undermineRuleset;
         btnRun.Enabled = false;
-        lblStatus.Text = "Parsing raid log...";
+        lblStatus.Text = useUnd ? "Loading Undermine AH prices & parsing raid..." : "Parsing raid log...";
         try {
             var sw = Stopwatch.StartNew();
             var summary = await Task.Run(() => {
-                if (cachedPrices == null || cachedAucPath != aucPath) {
-                    cachedPrices = CborDecoder.ParseRealm(aucPath, "PvP Horde");
-                    cachedAucPath = aucPath;
+                if (useUnd) {
+                    string cacheKey = "UNDERMINE:" + undReg + "/" + undRul;
+                    if (cachedPrices == null || cachedAucPath != cacheKey) {
+                        var undRes = UndermineExchangeClient.FetchOrLoadPrices(undKey, undReg, undRul, false);
+                        cachedPrices = undRes.Prices;
+                        cachedAucPath = cacheKey;
+                        undermineSnapshotLabel = undRes.LocalSnapshotLabel;
+                    }
+                } else {
+                    if (cachedPrices == null || cachedAucPath != aucPath) {
+                        cachedPrices = CborDecoder.ParseRealm(aucPath, "PvP Horde");
+                        cachedAucPath = aucPath;
+                    }
                 }
                 return AuditEngine.Run(logPath, cachedPrices, zoneMode, ammoMode, hideArrowType, demonicAsDark, priceDay);
             });
@@ -5531,10 +5884,10 @@ public class MainForm : Form {
             if (summary.Rows.Count > 0) {
                 try { InGameAddonSync.ExportLiveData(summary, logPath, CurrentPricingLabel()); } catch { }
             }
-            lblStatus.Text = string.Format("Synced in {0:0.0}s ({1}p, {2:0}g)", sw.Elapsed.TotalSeconds, summary.TotalPulls, summary.GuildTotalG);
+            lblStatus.Text = string.Format("Synced in {0:0.0}s ({1}p, {2:0}g \u2022 {3})", sw.Elapsed.TotalSeconds, summary.TotalPulls, summary.GuildTotalG, useUnd ? "Undermine API" : "Auctionator");
         } catch (Exception ex) {
-            MessageBox.Show("Error parsing log:\n" + ex.Message, "Audit Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
-            lblStatus.Text = "Parse error";
+            MessageBox.Show("Error running raid audit:\n" + ex.Message, "Audit Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            lblStatus.Text = "Audit error";
         } finally {
             btnRun.Enabled = true;
         }
