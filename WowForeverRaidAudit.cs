@@ -1005,7 +1005,7 @@ public static class AuditEngine {
     }
 
     private class InternalRaider {
-        public string Guid, Name, ClassName, Role;
+        public string Guid, Name, ClassName, Role, ExplicitClass;
         public int Pulls, HunterShots;
         public Dictionary<string, int> SpellCounts = new Dictionary<string, int>();
         public Dictionary<string, int> AllSpells = new Dictionary<string, int>();
@@ -1017,12 +1017,38 @@ public static class AuditEngine {
         public int FirstDeaths = 0;
         public int NoDefDeaths = 0;
         public DateTime LastDefensiveTime = DateTime.MinValue;
+        public DateTime LastDeathTime = DateTime.MinValue;
         public DateTime LastFlaskSeenTime = DateTime.MinValue;
         public string LastFlaskSeenSpellId = "";
+        public Dictionary<string, DateTime> LastFlaskCredited = new Dictionary<string, DateTime>();
+        public Dictionary<string, DateTime> LastBuffCredited = new Dictionary<string, DateTime>();
         public Dictionary<string, DateTime> LastTempCredited = new Dictionary<string, DateTime>(); // key -> last credited time (30m dedupe)
-        public Dictionary<string, DateTime> LastJujuCredited = new Dictionary<string, DateTime>(); // spellId -> last credited time (30m dedupe)
+        public Dictionary<string, DateTime> LastJujuCredited = new Dictionary<string, DateTime>(); // spellId -> last credited time
         public List<string> UnflaskedEncounters = new List<string>();
         public List<string> NoDefDeathEncounters = new List<string>();
+    }
+
+    private static string StripSpellRank(string sn) {
+        if (string.IsNullOrEmpty(sn)) return "";
+        int idx = sn.IndexOf(" (Rank ", StringComparison.OrdinalIgnoreCase);
+        return idx > 0 ? sn.Substring(0, idx) : sn;
+    }
+
+    private static string NormalizePlayerKey(string name) {
+        if (string.IsNullOrEmpty(name)) return "";
+        return StripRealm(name).Replace("-", "").Replace(" ", "").ToLowerInvariant();
+    }
+
+    private static int GetBuffDurationMin(string sid) {
+        if (sid == "17038") return 20; // Winterfall Firewater
+        if (sid == "25804" || sid == "22789" || sid == "22790") return 15; // Rumsey / Grog / Kreeg
+        if (sid == "11371") return 30; // Gift of Arthas
+        return 60; // Standard 1h elixirs
+    }
+
+    private static int GetJujuDurationMin(string sid) {
+        if (sid == "16329" || sid == "16322" || sid == "16325" || sid == "16326") return 10; // Might, Flurry, Chill, Ember
+        return 30; // Power, Guile, Escape
     }
 
     public static long GetPrice(Dictionary<string, AuctionatorEntry> db, string itemId, int charges, long fallback, int priceDay) {
@@ -1096,15 +1122,26 @@ public static class AuditEngine {
         foreach (var kv in spellMap) if (kv.Value.Category == "Elixir") elixirBuffIds.Add(kv.Key);
         elixirBuffIds.Add("17038"); // Winterfall Firewater
         var jujuIds = new HashSet<string> { "16321","16322","16323","16325","16326","16327","16329" };
-        // Map COMBATANT_INFO weapon tempEnchantId -> apply SpellID in spellMap
+        // Map COMBATANT_INFO weapon tempEnchantId -> apply SpellID in spellMap (stones, weightstones, and 5-charge oils!)
         var tempEnchToSpell = new Dictionary<int, string> {
             {2506, "22756"}, // Elemental Sharpening Stone
             {1643, "16138"}, // Dense Sharpening Stone (Sharpen Blade V)
             {483,  "9900"},  // Solid Sharpening Stone (Sharpen Blade IV)
             {1703, "16622"}, // Dense Weightstone (Enhance Blunt Weapon V)
             {484,  "9904"},  // Solid Weightstone (Enhance Blunt Weapon IV)
-            {2684, "28891"}  // Consecrated Sharpening Stone
+            {2684, "28891"}, // Consecrated Sharpening Stone
+            {2623, "25117"}, // Minor Wizard Oil (5 charges)
+            {2624, "25118"}, // Minor Mana Oil (5 charges)
+            {2626, "25119"}, // Lesser Wizard Oil (5 charges)
+            {2625, "25120"}, // Lesser Mana Oil (5 charges)
+            {2627, "25121"}, // Wizard Oil (5 charges)
+            {2628, "25122"}, // Brilliant Wizard Oil (5 charges)
+            {2629, "25123"}, // Brilliant Mana Oil (5 charges)
+            {2685, "28898"}, // Blessed Wizard Oil
+            {25,   "3594"},  // Shadow Oil
+            {26,   "3595"}   // Frost Oil
         };
+        var tempEnchSpellIds = new HashSet<string>(tempEnchToSpell.Values);
 
         // Defensive / life-saving spells (Healthstones, Healing Pots, LIP, Whipper Root, Ice Block, Divine Shield, Barkskin, Last Stand, Shield Wall, Evasion, Feign)
         var defensiveNames = new HashSet<string> {
@@ -1161,14 +1198,24 @@ public static class AuditEngine {
             }
         }
 
-        // Pass 1: Roster & Encounters (segment-aware + cross-log player GUID unification!)
+        // Pass 1: Roster & Encounters (segment-aware + cross-log player GUID unification + WCL class metadata!)
         bool inZone = startInZone;
         bool segSawZone = false;
+        var explicitClassByGuid = new Dictionary<string, string>();
         using (var fs = new FileStream(logPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
         using (var sr = new StreamReader(fs, Encoding.UTF8)) {
             string line;
             while ((line = sr.ReadLine()) != null) {
                 if (line.StartsWith("# SEGMENT_BREAK,")) { inZone = false; segSawZone = false; continue; }
+                if (line.StartsWith("# ACTOR_CLASS,")) {
+                    var ac = line.Split(',');
+                    if (ac.Length >= 3 && !string.IsNullOrEmpty(ac[1]) && !string.IsNullOrEmpty(ac[2])) {
+                        explicitClassByGuid[ac[1].Trim()] = ac[2].Trim();
+                        if (ac.Length >= 4 && !string.IsNullOrEmpty(ac[3]) && !guidToName.ContainsKey(ac[1].Trim()))
+                            guidToName[ac[1].Trim()] = ac[3].Trim();
+                    }
+                    continue;
+                }
                 int sp = line.IndexOf("  "); if (sp < 0) continue;
                 string rest = line.Substring(sp + 2);
                 if (rest.StartsWith("ZONE_CHANGE,")) {
@@ -1212,14 +1259,15 @@ public static class AuditEngine {
         }
         foreach (var r in raiders.Values) {
             if (guidToName.ContainsKey(r.Guid)) r.Name = StripRealm(guidToName[r.Guid]);
+            if (explicitClassByGuid.ContainsKey(r.Guid)) r.ExplicitClass = explicitClassByGuid[r.Guid];
         }
-        // Unify players across combined Local + WCL split logs (different GUIDs, same character name)
+        // Unify players across combined Local + WCL split logs (different GUIDs, space vs hyphen name differences)
         var guidAlias = new Dictionary<string, string>();
         var nameToCanonGuid = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         var mergedRaiders = new Dictionary<string, InternalRaider>();
         foreach (var kv in raiders) {
             var r = kv.Value;
-            string normNm = !string.IsNullOrEmpty(r.Name) && !r.Name.StartsWith("Player-") ? r.Name : r.Guid;
+            string normNm = !string.IsNullOrEmpty(r.Name) && !r.Name.StartsWith("Player-") ? NormalizePlayerKey(r.Name) : r.Guid;
             string canonG;
             if (!nameToCanonGuid.TryGetValue(normNm, out canonG)) {
                 canonG = r.Guid;
@@ -1227,13 +1275,15 @@ public static class AuditEngine {
                 mergedRaiders[canonG] = r;
             } else {
                 mergedRaiders[canonG].Pulls += r.Pulls;
+                if (string.IsNullOrEmpty(mergedRaiders[canonG].ExplicitClass) && !string.IsNullOrEmpty(r.ExplicitClass))
+                    mergedRaiders[canonG].ExplicitClass = r.ExplicitClass;
             }
             guidAlias[r.Guid] = canonG;
         }
         raiders = mergedRaiders;
         foreach (var kv in guidToName) {
             if (!guidAlias.ContainsKey(kv.Key)) {
-                string normNm = StripRealm(kv.Value);
+                string normNm = NormalizePlayerKey(kv.Value);
                 string canonG;
                 if (nameToCanonGuid.TryGetValue(normNm, out canonG)) guidAlias[kv.Key] = canonG;
             }
@@ -1360,6 +1410,8 @@ public static class AuditEngine {
                             var r = raiders[dg];
                             r.BossDeaths++;
                             encounterDeaths++;
+                            DateTime dDt = ParseLogTime(tsStr);
+                            if (dDt != DateTime.MinValue) r.LastDeathTime = dDt;
                             if (encounterDeaths == 1) r.FirstDeaths++;
                             if (currentPull != null) {
                                 currentPull.Deaths++;
@@ -1368,9 +1420,8 @@ public static class AuditEngine {
                             }
                             // Only flag No-Def deaths on the first 3 deaths of a pull (ignore post-wipe-call deaths!)
                             if (encounterDeaths <= 3) {
-                                DateTime dt = ParseLogTime(tsStr);
-                                if (dt != DateTime.MinValue) {
-                                    if (r.LastDefensiveTime == DateTime.MinValue || (dt - r.LastDefensiveTime).TotalSeconds > 120) {
+                                if (dDt != DateTime.MinValue) {
+                                    if (r.LastDefensiveTime == DateTime.MinValue || (dDt - r.LastDefensiveTime).TotalSeconds > 120) {
                                         r.NoDefDeaths++;
                                         r.NoDefDeathEncounters.Add(string.IsNullOrEmpty(currentEnc) ? "Boss" : currentEnc);
                                         if (currentPull != null) {
@@ -1428,7 +1479,7 @@ public static class AuditEngine {
                     var f = SplitCsv(rest, 12);
                     string g = f.Count >= 2 ? canonGuid(f[1]) : "";
                     if (f.Count < 11 || !raiders.ContainsKey(g)) continue;
-                    string sid = f[9], sn = f[10];
+                    string sid = f[9], sn = StripSpellRank(f[10]);
                     var r = raiders[g];
                     if (!r.AllSpells.ContainsKey(sn)) r.AllSpells[sn] = 0;
                     r.AllSpells[sn]++;
@@ -1447,11 +1498,12 @@ public static class AuditEngine {
                     if (spellMap.ContainsKey(sid) && !jujuIds.Contains(sid)) {
                         DateTime dt = ParseLogTime(tsStr);
                         castBuffConsume.Add(g + "|" + sid);
+                        if (dt != DateTime.MinValue) r.LastBuffCredited[sid] = dt;
                         if (flaskCastIds.Contains(sid)) {
                             castFlask.Add(g + "|" + sid);
-                            if (dt != DateTime.MinValue) r.LastFlaskSeenTime = dt;
+                            if (dt != DateTime.MinValue) { r.LastFlaskSeenTime = dt; r.LastFlaskCredited[sid] = dt; }
                         }
-                        if (sid == "22756" || sid == "16138" || sid == "9900" || sid == "16622" || sid == "9904" || sid == "28891") {
+                        if (tempEnchSpellIds.Contains(sid)) {
                             if (dt != DateTime.MinValue) r.LastTempCredited["cast|" + sid] = dt;
                         }
                         if (!r.SpellCounts.ContainsKey(sid)) r.SpellCounts[sid] = 0;
@@ -1485,33 +1537,56 @@ public static class AuditEngine {
                             string sid = bParts[i + 1].Trim();
                             if (flaskBuffIds.Contains(sid)) {
                                 hasFlask = true;
-                                if (pullTime != DateTime.MinValue) r.LastFlaskSeenTime = pullTime;
+                                if (pullTime != DateTime.MinValue) { r.LastFlaskSeenTime = pullTime; r.LastFlaskSeenSpellId = sid; }
                                 if (flaskCastIds.Contains(sid) && spellMap.ContainsKey(sid)) {
                                     string fk = g + "|" + sid;
-                                    if (!castFlask.Contains(fk) && !preFlaskAdded.Contains(fk)) {
+                                    DateTime lastF;
+                                    bool hasF = r.LastFlaskCredited.TryGetValue(sid, out lastF);
+                                    if (!hasF && !castFlask.Contains(fk) && !preFlaskAdded.Contains(fk)) {
                                         preFlaskAdded.Add(fk);
+                                        if (pullTime != DateTime.MinValue) r.LastFlaskCredited[sid] = pullTime;
+                                        if (!r.SpellCounts.ContainsKey(sid)) r.SpellCounts[sid] = 0;
+                                        r.SpellCounts[sid]++;
+                                    } else if (isWclImport && hasF && pullTime != DateTime.MinValue && (pullTime - lastF).TotalMinutes >= 115) {
+                                        // WCL omits out-of-combat casts: flask still active >= 115m after previous flask = refreshed between bosses!
+                                        r.LastFlaskCredited[sid] = pullTime;
                                         if (!r.SpellCounts.ContainsKey(sid)) r.SpellCounts[sid] = 0;
                                         r.SpellCounts[sid]++;
                                     }
                                 }
                             }
                             if (elixirBuffIds.Contains(sid)) hasElixir = true;
-                            // Credit pre-raid active Elixirs / Gift of Arthas / Firewater / Alcohol seen in COMBATANT_INFO before any cast in log
+                            // Credit pre-raid active Elixirs / Gift of Arthas / Firewater / Alcohol (plus death/expiry OOC refreshes on WCL!)
                             SpellDef buffDef;
                             if (!flaskBuffIds.Contains(sid) && !jujuIds.Contains(sid) && spellMap.TryGetValue(sid, out buffDef)) {
                                 if (buffDef.Category == "Elixir" || sid == "17038" || sid == "25804" || sid == "22789" || sid == "22790") {
                                     string bk = g + "|" + sid;
-                                    if (!castBuffConsume.Contains(bk) && !preBuffAdded.Contains(bk)) {
+                                    DateTime lastB;
+                                    bool hasB = r.LastBuffCredited.TryGetValue(sid, out lastB);
+                                    if (!hasB && !castBuffConsume.Contains(bk) && !preBuffAdded.Contains(bk)) {
                                         preBuffAdded.Add(bk);
+                                        if (pullTime != DateTime.MinValue) r.LastBuffCredited[sid] = pullTime;
                                         if (!r.SpellCounts.ContainsKey(sid)) r.SpellCounts[sid] = 0;
                                         r.SpellCounts[sid]++;
+                                    } else if (isWclImport && hasB && pullTime != DateTime.MinValue) {
+                                        int durMin = GetBuffDurationMin(sid);
+                                        bool diedSince = (r.LastDeathTime > lastB && r.LastDeathTime < pullTime);
+                                        bool expiredSince = (pullTime - lastB).TotalMinutes >= (durMin - 3);
+                                        if (diedSince || expiredSince) {
+                                            r.LastBuffCredited[sid] = pullTime;
+                                            if (!r.SpellCounts.ContainsKey(sid)) r.SpellCounts[sid] = 0;
+                                            r.SpellCounts[sid]++;
+                                        }
                                     }
                                 }
                             }
-                            // Credit pre-applied / out-of-range Jujus seen in COMBATANT_INFO (1 per 30 min)
+                            // Credit pre-applied / out-of-range Jujus seen in COMBATANT_INFO (exact 10m/30m duration + death-aware!)
                             if (jujuIds.Contains(sid) && pullTime != DateTime.MinValue) {
                                 DateTime lastJ;
-                                if (!r.LastJujuCredited.TryGetValue(sid, out lastJ) || (pullTime - lastJ).TotalMinutes >= 28) {
+                                int jDur = GetJujuDurationMin(sid);
+                                bool hasJ = r.LastJujuCredited.TryGetValue(sid, out lastJ);
+                                bool diedSinceJ = hasJ && (r.LastDeathTime > lastJ && r.LastDeathTime < pullTime);
+                                if (!hasJ || diedSinceJ || (pullTime - lastJ).TotalMinutes >= (jDur - 1)) {
                                     r.LastJujuCredited[sid] = pullTime;
                                     if (!r.SpellCounts.ContainsKey(sid)) r.SpellCounts[sid] = 0;
                                     r.SpellCounts[sid]++;
@@ -2110,6 +2185,47 @@ public static class AuditEngine {
     }
 
     private static void DetectClassRole(InternalRaider r) {
+        if (!string.IsNullOrEmpty(r.ExplicitClass)) {
+            string ec = r.ExplicitClass;
+            r.ClassName = ec;
+            if (ec == "Hunter" || ec == "Mage") { r.Role = "Ranged DPS"; return; }
+            if (ec == "Rogue") { r.Role = "Melee DPS"; return; }
+            if (ec == "Warrior") { r.Role = Cnt(r,"Shield Block","Shield Slam","Revenge","Taunt","Defensive Stance") >= 10 ? "Tank" : "Melee DPS"; return; }
+            if (ec == "Warlock") {
+                int ot = Cnt(r,"Searing Pain") + (r.SpellCounts.ContainsKey("17626") ? 50 : 0);
+                r.Role = ot >= 40 ? "Ranged DPS (Off-Tank)" : "Ranged DPS";
+                return;
+            }
+            if (ec == "Paladin") {
+                if (Cnt(r,"Flash of Light","Holy Light","Holy Shock") >= 25) r.Role = "Healer";
+                else if (Cnt(r,"Holy Shield","Seal of Fury","Righteous Fury") >= 10) r.Role = "Tank";
+                else r.Role = "Melee DPS";
+                return;
+            }
+            if (ec == "Shaman") {
+                if (Cnt(r,"Chain Heal","Lesser Healing Wave","Healing Wave","Riptide") >= 25) r.Role = "Healer";
+                else if (Cnt(r,"Stormstrike","Maelstrom Ready!","Lava Lash") >= 15) r.Role = "Melee DPS (Enh)";
+                else r.Role = "Ranged DPS (Ele)";
+                return;
+            }
+            if (ec == "Priest") {
+                r.Role = Cnt(r,"Mind Flay","Mind Blast","Shadow Word: Pain","Shadow Word: Death","Shadowform") > Cnt(r,"Renew","Flash Heal","Greater Heal","Prayer of Mending","Prayer of Healing") ? "Ranged DPS (Shadow)" : "Healer";
+                return;
+            }
+            if (ec == "Druid") {
+                int bear = Cnt(r,"Maul","Swipe","Lacerate","Growl","Mangle (Bear)");
+                int cat = Cnt(r,"Shred","Ferocious Bite","Rip","Rake","Mangle (Cat)");
+                int boom = Cnt(r,"Starfire","Wrath","Moonfire","Insect Swarm");
+                int heal = Cnt(r,"Rejuvenation","Regrowth","Healing Touch","Swiftmend","Wild Growth","Lifebloom");
+                if (bear >= 20) r.Role = "Tank";
+                else if (cat >= 20) r.Role = "Melee DPS (Feral)";
+                else if (heal > boom * 3) r.Role = "Healer";
+                else if (boom >= 20 && heal >= 20) r.Role = "Ranged DPS (Flex Heal)";
+                else if (boom > heal) r.Role = "Ranged DPS (Balance)";
+                else r.Role = "Healer";
+                return;
+            }
+        }
         if (Cnt(r,"Auto Shot","Arcane Shot","Aimed Shot","Serpent Sting","Multi-Shot") >= 15) { r.ClassName="Hunter"; r.Role="Ranged DPS"; return; }
         if (Cnt(r,"Hemorrhage","Sinister Strike","Backstab","Eviscerate","Rupture","Garrote","Shank") >= 15) { r.ClassName="Rogue"; r.Role="Melee DPS"; return; }
         if (Cnt(r,"Heroic Strike","Bloodthirst","Whirlwind","Mortal Strike","Shield Slam","Sunder Armor","Revenge") >= 15) {
@@ -2573,7 +2689,7 @@ public class UpdateInfo {
 }
 
 public static class AppUpdater {
-    public const string AppVersion = "2.0.0";
+    public const string AppVersion = "2.0.1";
     public const string RepoSlug   = "ulkdome-bit/wow-forever-raid-audit";
     public const string Branch     = "main";
 
@@ -3051,8 +3167,11 @@ public static class WarcraftLogsImporter {
 
     private static string StripRealmSimple(string name) {
         if (string.IsNullOrEmpty(name)) return "";
-        int dash = name.IndexOf('-');
-        return dash > 0 ? name.Substring(0, dash) : name;
+        int i = name.IndexOf("-PvP", StringComparison.OrdinalIgnoreCase);
+        if (i > 0) name = name.Substring(0, i);
+        i = name.IndexOf("-PvE", StringComparison.OrdinalIgnoreCase);
+        if (i > 0) name = name.Substring(0, i);
+        return name.Replace("-", "").Replace(" ", "").ToLowerInvariant();
     }
 
     private static long ParseLogLineEpochMs(string line) {
@@ -3169,6 +3288,7 @@ public static class WarcraftLogsImporter {
         var actorGuid = new Dictionary<long, string>();
         var actorName = new Dictionary<long, string>();
         var actorShortName = new Dictionary<long, string>();
+        var actorClass = new Dictionary<long, string>();
         var abilityName = new Dictionary<long, string>();
         var master = rep["masterData"] as Dictionary<string, object>;
         if (master != null) {
@@ -3183,6 +3303,8 @@ public static class WarcraftLogsImporter {
                     actorGuid[aid] = "Player-WCL-" + code + "-" + aid.ToString("X4");
                     actorName[aid] = nm + (string.IsNullOrEmpty(srv) ? "" : ("-" + srv.Replace(" ", "")));
                     actorShortName[aid] = StripRealmSimple(nm);
+                    string subType = GetStr(a, "subType", "");
+                    if (!string.IsNullOrEmpty(subType)) actorClass[aid] = subType;
                 }
             }
             var abils = master["abilities"] as object[];
@@ -3191,7 +3313,12 @@ public static class WarcraftLogsImporter {
                     var ab = abObj as Dictionary<string, object>;
                     if (ab == null) continue;
                     long gid = GetLong(ab, "gameID", 0);
-                    if (gid > 0) abilityName[gid] = GetStr(ab, "name", "Spell #" + gid);
+                    if (gid > 0) {
+                        string anm = GetStr(ab, "name", "Spell #" + gid);
+                        int rIdx = anm.IndexOf(" (Rank ", StringComparison.OrdinalIgnoreCase);
+                        if (rIdx > 0) anm = anm.Substring(0, rIdx);
+                        abilityName[gid] = anm;
+                    }
                 }
             }
         }
@@ -3231,6 +3358,9 @@ public static class WarcraftLogsImporter {
 
         var synth = bundle.Lines;
         synth.Add(new SynthLine { TsMs = repStartMs, Priority = 0, Line = string.Format("{0}  COMBAT_LOG_VERSION,22,ADVANCED_LOG_ENABLED,1,BUILD_VERSION,1.60.1,PROJECT_ID,18", FormatLogTs(repStartMs)) });
+        foreach (var kv in actorClass) {
+            synth.Add(new SynthLine { TsMs = repStartMs, Priority = 0, Line = string.Format("# ACTOR_CLASS,{0},{1},{2}", actorGuid[kv.Key], CleanCsv(kv.Value), CleanCsv(actorName[kv.Key])) });
+        }
         synth.Add(new SynthLine { TsMs = repStartMs, Priority = 1, Line = string.Format("{0}  ZONE_CHANGE,0,\"{1}\",0", FormatLogTs(repStartMs), CleanCsv(defaultZone)) });
 
         string lastZone = defaultZone;
@@ -3458,7 +3588,7 @@ public static class WarcraftLogsImporter {
                 long firstKeptStart = keptFights.Min(x => x.StartMs);
 
                 foreach (var sl in b.Lines) {
-                    bool isZoneOrHeader = sl.Line.IndexOf("  ZONE_CHANGE,", StringComparison.Ordinal) > 0 || sl.Line.IndexOf("  COMBAT_LOG_VERSION,", StringComparison.Ordinal) > 0;
+                    bool isZoneOrHeader = sl.Line.StartsWith("# ACTOR_CLASS,") || sl.Line.IndexOf("  ZONE_CHANGE,", StringComparison.Ordinal) > 0 || sl.Line.IndexOf("  COMBAT_LOG_VERSION,", StringComparison.Ordinal) > 0;
                     if (!isZoneOrHeader && skippedFights.Count > 0) {
                         bool inSkipped = false;
                         foreach (var sf in skippedFights) {

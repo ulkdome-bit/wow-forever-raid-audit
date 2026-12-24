@@ -1,7 +1,7 @@
 {
-  "version": "2.0.0",
-  "notes": "v2.0.0 Complete UI/UX Revamp + 20-Man & 10-Man Split WCL Combiner: Brand-new Obsidian-Slate sidebar navigation with Executive Overview Dashboard (4 KPI cards, clickable Top Spenders chart, plain-English tagged Key Errors callouts, Guild Category Mix & Role Averages, Costliest Bosses), instant search + role/error filter pills, collapsible Inspector, inline gold proportion bars, rounded Grade/Kill pill badges, native Windows dark title bar, auto-load on startup, AND a dead-simple 'Import / Merge WCL' combiner that merges your 20-man + parallel 10-man splits with automatic 20-man duplicate skipping and cross-log player unification!",
-  "exe_url": "https://github.com/ulkdome-bit/wow-forever-raid-audit/releases/download/v2.0.0/WowForeverRaidAudit.exe",
+  "version": "2.0.1",
+  "notes": "v2.0.1 WCL Import Accuracy & Split-Merge Precision Fixes: (1) Exact Class & Spec/Role tagging on WCL imports via #ACTOR_CLASS + stripping '(Rank N)' from WCL spell names (zero 'Unknown' classes, accurate defensive detection); (2) Added all Weapon Oil tempEnchants (Wizard Oil, Lesser Mana Oil, Shadow Oil, etc.) with accurate 5-charge pricing; (3) Death-aware & duration-aware out-of-combat Flask/Elixir/Juju/Firewater/Rumsey refresh tracking on WCL imports; (4) Space-vs-hyphen player name normalization ('Xz-Zx' == 'Xz Zx') for rock-solid Local + WCL split merging and 20-man duplicate skipping.",
+  "exe_url": "https://github.com/ulkdome-bit/wow-forever-raid-audit/releases/download/v2.0.1/WowForeverRaidAudit.exe",
   "items_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_items.tsv",
   "enchants_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_enchants.tsv",
   "consumes_url": "https://raw.githubusercontent.com/ulkdome-bit/wow-forever-raid-audit/main/wowf_consumes.tsv"
